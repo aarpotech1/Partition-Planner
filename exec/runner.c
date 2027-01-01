@@ -24,6 +24,9 @@
 #define HEAD_FILE "gpt-head-1m.bin"
 #define TAIL_FILE "gpt-tail-1m.bin"
 #define MANIFEST_FILE "gpt-backup.sha256"
+#define BOOT_CODE_BYTES 440
+#define BOOT_BACKUP_FILE "mbr-boot-sector.bin"
+#define BOOT_MANIFEST_FILE "boot-clean.sha256"
 
 static int sha256_buffer(const unsigned char *buf, size_t len, char out_hex[SHA256_HEX_LEN + 1]) {
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -831,6 +834,128 @@ static int analyze_chunk_sectorwise(int fd,
     return 0;
 }
 
+static int write_boot_manifest(const char *manifest_path,
+                               uint64_t size_bytes,
+                               const char *sector_hex) {
+    int fd = open(manifest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror(manifest_path);
+        return -1;
+    }
+
+    char body[256];
+    int n = snprintf(body, sizeof(body), "size_bytes=%llu\n%s  %s\n",
+                     (unsigned long long)size_bytes, sector_hex, BOOT_BACKUP_FILE);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = (write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n, NULL) == 0 &&
+              fsync(fd) == 0) ? 0 : -1;
+    if (rc != 0) {
+        perror("write boot manifest");
+    }
+    close(fd);
+    return rc;
+}
+
+/* Zeroes the MBR boot-code area (bytes 0..439 of sector 0) after a verified backup.
+ * The partition table bytes (446..511) and the GPT header are never touched. */
+static int run_boot_clean(int fd, const char *device, uint64_t size_bytes,
+                          uint32_t sector_size, const char *backup_dir) {
+    (void)size_bytes;
+    if (sector_size < 512) {
+        fprintf(stderr, "Sector size %u is too small to contain a boot-code area\n", sector_size);
+        return 1;
+    }
+
+    if (mkdir(backup_dir, 0700) < 0 && errno != EEXIST) {
+        perror(backup_dir);
+        return 1;
+    }
+    char backup_path[512], manifest_path[512];
+    snprintf(backup_path, sizeof(backup_path), "%s/%s", backup_dir, BOOT_BACKUP_FILE);
+    snprintf(manifest_path, sizeof(manifest_path), "%s/%s", backup_dir, BOOT_MANIFEST_FILE);
+
+    unsigned char *sector = malloc(sector_size);
+    unsigned char *verify = malloc(sector_size);
+    if (!sector || !verify) {
+        fprintf(stderr, "Out of memory cleaning boot code\n");
+        free(sector);
+        free(verify);
+        return 1;
+    }
+
+    /* Back up the whole first sector before touching anything. */
+    if (pread_exact(fd, sector, sector_size, 0) != 0) {
+        fprintf(stderr, "Cannot read sector 0 of %s: %s\n", device, strerror(errno));
+        free(sector);
+        free(verify);
+        return 1;
+    }
+    char want_hex[SHA256_HEX_LEN + 1];
+    if (sha256_buffer(sector, sector_size, want_hex) != 0) {
+        fprintf(stderr, "Could not hash the sector 0 backup\n");
+        free(sector);
+        free(verify);
+        return 1;
+    }
+
+    int out_fd = open(backup_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out_fd < 0) {
+        perror(backup_path);
+        free(sector);
+        free(verify);
+        return 1;
+    }
+    if (write_exact_at(out_fd, 0, sector, sector_size, NULL) != 0 || fsync(out_fd) != 0) {
+        perror("write boot backup");
+        close(out_fd);
+        free(sector);
+        free(verify);
+        return 1;
+    }
+    close(out_fd);
+
+    /* Re-read the backup from disk and verify its digest before wiping. */
+    if (read_exact_file(backup_path, verify, sector_size, NULL) != 0) {
+        free(sector);
+        free(verify);
+        return 1;
+    }
+    char got_hex[SHA256_HEX_LEN + 1];
+    if (sha256_buffer(verify, sector_size, got_hex) != 0 ||
+        !hex_equal_const_time(got_hex, want_hex)) {
+        fprintf(stderr, "Boot backup verification failed; refusing to clean %s\n", device);
+        free(sector);
+        free(verify);
+        return 1;
+    }
+
+    if (write_boot_manifest(manifest_path, size_bytes, want_hex) != 0) {
+        fprintf(stderr, "Could not write %s\n", manifest_path);
+        free(sector);
+        free(verify);
+        return 1;
+    }
+
+    memset(sector, 0, BOOT_CODE_BYTES);
+    if (write_exact_at(fd, 0, sector, BOOT_CODE_BYTES, NULL) != 0 || fsync(fd) != 0) {
+        fprintf(stderr, "Boot-code write failed on %s; the backup remains in %s\n",
+                device, backup_dir);
+        free(sector);
+        free(verify);
+        return 1;
+    }
+
+    free(sector);
+    free(verify);
+    printf("Drift by AArpotech 1: BOOT-CLEAN OK: zeroed %u bytes of boot code in sector 0 of %s; "
+           "backup saved in %s\n", (unsigned int)BOOT_CODE_BYTES, device, backup_dir);
+    return 0;
+}
+
 static int run_analyze(const char *device) {
     int fd = open(device, O_RDONLY);
     if (fd < 0) {
@@ -986,6 +1111,7 @@ int main(int argc, char **argv) {
     bool restore = false;
     bool inspect = false;
     bool analyze = false;
+    bool boot_clean = false;
     bool mkfs = false;
     bool allow_real_disk = false;
 
@@ -1004,6 +1130,8 @@ int main(int argc, char **argv) {
             inspect = true;
         } else if (strcmp(argv[i], "--analyze") == 0) {
             analyze = true;
+        } else if (strcmp(argv[i], "--boot-clean") == 0) {
+            boot_clean = true;
         } else if (strcmp(argv[i], "--mkfs") == 0) {
             mkfs = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
@@ -1014,16 +1142,28 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) || (!restore && !plan_path && !inspect)) {
+    if (!device || (commit && restore) || (!restore && !plan_path && !inspect && !boot_clean)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
                 "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--mkfs] [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n",
-                argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
+    }
+
+    if (boot_clean && (restore || inspect || analyze || mkfs || plan_path)) {
+        fprintf(stderr, "--boot-clean cannot be combined with --restore, --inspect, --analyze, --mkfs, or --plan\n");
+        return 2;
+    }
+
+    if (boot_clean && !commit) {
+        fprintf(stderr,
+                "Refusing boot-clean in dry-run: wiping the boot code requires --commit\n");
+        return 1;
     }
 
     if (mkfs && (!commit || restore || !plan_path)) {
@@ -1070,7 +1210,7 @@ int main(int argc, char **argv) {
 
     PartitionPlan plan;
     char plan_error[256] = {0};
-    if (!restore && plan_load_json(plan_path, &plan, plan_error, sizeof(plan_error)) != 0) {
+    if (!restore && !boot_clean && plan_load_json(plan_path, &plan, plan_error, sizeof(plan_error)) != 0) {
         fprintf(stderr, "%s\n", plan_error[0] ? plan_error : "Could not read transaction plan");
         return 1;
     }
@@ -1097,6 +1237,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         return 0;
+    }
+
+    if (boot_clean) {
+        int rc = run_boot_clean(fd, device, size_bytes, (uint32_t)sector_size, backup_dir);
+        close(fd);
+        return rc;
     }
 
     if (plan_validate(&plan, device, size_bytes, (uint32_t)sector_size,

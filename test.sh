@@ -57,6 +57,17 @@ PART_FSTYPE="$(lsblk -nr -o FSTYPE "${LOOP}p2")"
 test "$PART_FSTYPE" = "ext4"
 test "$(sudo dumpe2fs -h "${LOOP}p2" 2>/dev/null | awk -F'= ' '/volume name/ { print $2 }')" = "root"
 
+# Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
+if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
+    echo "ERROR: boot-clean ran without --commit" >&2
+    exit 1
+fi
+sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup" --commit
+test -s "$WORKDIR/backup/mbr-boot-sector.bin"
+test -s "$WORKDIR/backup/boot-clean.sha256"
+PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
+test "$PART_NUMBERS" = "2"
+
 sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-after.txt"
 grep -q "size: 256 MiB" "$WORKDIR/inspect-after.txt"
 grep -q "partitions: 1" "$WORKDIR/inspect-after.txt"
