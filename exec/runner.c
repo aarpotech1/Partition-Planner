@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "plan.h"
+#include "progress.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -48,7 +49,10 @@ static bool hex_equal_const_time(const char *a, const char *b) {
     return diff == 0;
 }
 
-static int read_exact_file(const char *path, unsigned char *buf, size_t len) {
+static int read_exact_file(const char *path,
+                           unsigned char *buf,
+                           size_t len,
+                           const char *progress_label) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         perror(path);
@@ -64,34 +68,54 @@ static int read_exact_file(const char *path, unsigned char *buf, size_t len) {
 
     size_t done = 0;
     while (done < len) {
-        ssize_t n = read(fd, buf + done, len - done);
+        size_t chunk = len - done;
+        if (chunk > 256 * 1024) {
+            chunk = 256 * 1024;
+        }
+        ssize_t n = read(fd, buf + done, chunk);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) {
                 continue;
             }
+            progress_end();
             fprintf(stderr, "Short read on %s\n", path);
             close(fd);
             return -1;
         }
         done += (size_t)n;
+        if (progress_label) {
+            progress_bar(progress_label, (uint64_t)done, (uint64_t)len);
+        }
     }
 
     close(fd);
     return 0;
 }
 
-static int write_exact_at(int fd, off_t offset, const unsigned char *buf, size_t len) {
+static int write_exact_at(int fd,
+                          off_t offset,
+                          const unsigned char *buf,
+                          size_t len,
+                          const char *progress_label) {
     size_t done = 0;
     while (done < len) {
-        ssize_t w = pwrite(fd, buf + done, len - done, offset + (off_t)done);
+        size_t chunk = len - done;
+        if (chunk > 256 * 1024) {
+            chunk = 256 * 1024;
+        }
+        ssize_t w = pwrite(fd, buf + done, chunk, offset + (off_t)done);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) {
                 continue;
             }
+            progress_end();
             perror("pwrite");
             return -1;
         }
         done += (size_t)w;
+        if (progress_label) {
+            progress_bar(progress_label, (uint64_t)done, (uint64_t)len);
+        }
     }
     return 0;
 }
@@ -100,28 +124,10 @@ static int backup_region(int src_fd,
                          off_t offset,
                          size_t len,
                          const char *out_path,
+                         const char *progress_label,
                          char out_hex[SHA256_HEX_LEN + 1]) {
     unsigned char *buf = malloc(len);
     if (!buf) {
-        return -1;
-    }
-
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(src_fd, buf + done, len - done, offset + (off_t)done);
-        if (n <= 0) {
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            fprintf(stderr, "pread failed at offset %lld\n", (long long)offset);
-            free(buf);
-            return -1;
-        }
-        done += (size_t)n;
-    }
-
-    if (sha256_buffer(buf, len, out_hex) != 0) {
-        free(buf);
         return -1;
     }
 
@@ -132,10 +138,47 @@ static int backup_region(int src_fd,
         return -1;
     }
 
-    int rc = (write_exact_at(out_fd, 0, buf, len) == 0 && fsync(out_fd) == 0) ? 0 : -1;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done;
+        if (chunk > 256 * 1024) {
+            chunk = 256 * 1024;
+        }
+        ssize_t n = pread(src_fd, buf + done, chunk, offset + (off_t)done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            progress_end();
+            fprintf(stderr, "pread failed at offset %lld\n", (long long)offset);
+            free(buf);
+            close(out_fd);
+            return -1;
+        }
+        if (write_exact_at(out_fd, (off_t)done, buf + done, (size_t)n, NULL) != 0) {
+            progress_end();
+            free(buf);
+            close(out_fd);
+            return -1;
+        }
+        done += (size_t)n;
+        if (progress_label) {
+            progress_bar(progress_label, (uint64_t)done, (uint64_t)len);
+        }
+    }
+
+    if (sha256_buffer(buf, len, out_hex) != 0) {
+        progress_end();
+        free(buf);
+        close(out_fd);
+        return -1;
+    }
+
+    int rc = fsync(out_fd) == 0 ? 0 : -1;
     if (rc != 0) {
         perror("fsync backup");
     }
+    progress_end();
 
     free(buf);
     close(out_fd);
@@ -163,7 +206,7 @@ static int write_manifest(const char *manifest_path,
         return -1;
     }
 
-    int rc = (write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n) == 0 &&
+    int rc = (write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n, NULL) == 0 &&
               fsync(fd) == 0) ? 0 : -1;
     close(fd);
     return rc;
@@ -251,8 +294,8 @@ static int run_restore(int fd, const char *device, uint64_t size_bytes, const ch
     }
 
     char got_head[SHA256_HEX_LEN + 1], got_tail[SHA256_HEX_LEN + 1];
-    bool ok = read_exact_file(head_path, head_buf, REGION_BYTES) == 0 &&
-              read_exact_file(tail_path, tail_buf, REGION_BYTES) == 0 &&
+    bool ok = read_exact_file(head_path, head_buf, REGION_BYTES, "Reading head backup") == 0 &&
+              read_exact_file(tail_path, tail_buf, REGION_BYTES, "Reading tail backup") == 0 &&
               sha256_buffer(head_buf, REGION_BYTES, got_head) == 0 &&
               sha256_buffer(tail_buf, REGION_BYTES, got_tail) == 0;
 
@@ -270,9 +313,12 @@ static int run_restore(int fd, const char *device, uint64_t size_bytes, const ch
         return -1;
     }
 
-    int rc = (write_exact_at(fd, 0, head_buf, REGION_BYTES) == 0 &&
-              write_exact_at(fd, (off_t)(size_bytes - REGION_BYTES), tail_buf, REGION_BYTES) == 0 &&
+    int rc = (write_exact_at(fd, 0, head_buf, REGION_BYTES, "Restoring head region") == 0 &&
+              write_exact_at(fd, (off_t)(size_bytes - REGION_BYTES), tail_buf, REGION_BYTES,
+                             "Restoring tail region") == 0 &&
               fsync(fd) == 0) ? 0 : -1;
+
+    progress_end();
 
     free(head_buf);
     free(tail_buf);
@@ -314,9 +360,27 @@ static int run_sfdisk(const char *device, const char *script_path) {
 
     close(in_fd);
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        perror("waitpid");
-        return -1;
+    if (!progress_enabled()) {
+        if (waitpid(pid, &status, 0) < 0) {
+            perror("waitpid");
+            return -1;
+        }
+    } else {
+        /* Animate a spinner while sfdisk works; poll instead of blocking. */
+        for (;;) {
+            pid_t running = waitpid(pid, &status, WNOHANG);
+            if (running == pid) {
+                break;
+            }
+            if (running < 0) {
+                progress_end();
+                perror("waitpid");
+                return -1;
+            }
+            progress_spinner("Committing partition table");
+            usleep(100 * 1000);
+        }
+        progress_end();
     }
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
@@ -333,7 +397,7 @@ static int write_temporary_script(const char *script, char path[64]) {
         return -1;
     }
     size_t length = strlen(script);
-    int rc = write_exact_at(fd, 0, (const unsigned char *)script, length);
+    int rc = write_exact_at(fd, 0, (const unsigned char *)script, length, NULL);
     if (rc == 0 && fsync(fd) < 0) {
         perror("fsync plan script");
         rc = -1;
@@ -787,8 +851,9 @@ int main(int argc, char **argv) {
     snprintf(manifest_path, sizeof(manifest_path), "%s/%s", backup_dir, MANIFEST_FILE);
 
     char head_hex[SHA256_HEX_LEN + 1], tail_hex[SHA256_HEX_LEN + 1];
-    if (backup_region(fd, 0, REGION_BYTES, head_path, head_hex) != 0 ||
-        backup_region(fd, (off_t)(size_bytes - REGION_BYTES), REGION_BYTES, tail_path, tail_hex) != 0 ||
+    if (backup_region(fd, 0, REGION_BYTES, head_path, "Backing up head region", head_hex) != 0 ||
+        backup_region(fd, (off_t)(size_bytes - REGION_BYTES), REGION_BYTES, tail_path,
+                      "Backing up tail region", tail_hex) != 0 ||
         write_manifest(manifest_path, size_bytes, head_hex, tail_hex) != 0) {
         free(sfdisk_script);
         close(fd);

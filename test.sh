@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c -lcrypto
+gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c -lcrypto
 python3 -m unittest discover -s tests -v
 
 WORKDIR="$(mktemp -d)"
