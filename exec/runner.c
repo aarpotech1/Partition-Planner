@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "apps.h"
 #include "plan.h"
 #include "progress.h"
 #include "usage.h"
@@ -1423,6 +1424,7 @@ int main(int argc, char **argv) {
     bool defrag_mode = false;
     bool defrag_run = false;
     int defrag_partition = 0;
+    bool app_uninstall = false;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1454,6 +1456,8 @@ int main(int argc, char **argv) {
             defrag_partition = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--defrag-run") == 0) {
             defrag_run = true;
+        } else if (strcmp(argv[i], "--app-uninstall") == 0) {
+            app_uninstall = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -1472,9 +1476,23 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n"
-                "  %s --device /dev/loopN --analyze\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                "  %s --device /dev/loopN --analyze\n"
+                "  %s --app-uninstall --commit\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
+    }
+
+    if (app_uninstall) {
+        if (device || plan_path || restore || inspect || analyze || boot_clean || mkfs ||
+            fsck_mode || defrag_mode) {
+            fprintf(stderr, "--app-uninstall takes no --device and cannot be combined with other modes\n");
+            return 2;
+        }
+        if (!commit) {
+            fprintf(stderr, "Refusing app-uninstall in dry-run: removing applications requires --commit\n");
+            return 1;
+        }
+        return run_app_uninstall();
     }
 
     if (boot_clean && (restore || inspect || analyze || mkfs || fsck_mode || plan_path)) {

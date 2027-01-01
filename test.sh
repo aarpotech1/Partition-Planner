@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c exec/usage.c -lcrypto
+gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c exec/usage.c exec/apps.c -lcrypto
 python3 -m unittest discover -s tests -v
 
 WORKDIR="$(mktemp -d)"
@@ -105,6 +105,14 @@ fi
 grep -q "Refusing to write" "$WORKDIR/guard.txt"
 grep -q "mounted at" "$WORKDIR/guard.txt"
 sudo umount "${LOOP}p2"
+
+# Guided app uninstall: refuses in dry-run, and removes nothing without a selection.
+if sudo ./exec/runner --app-uninstall; then
+    echo "ERROR: app-uninstall ran without --commit" >&2
+    exit 1
+fi
+echo "" | sudo ./exec/runner --app-uninstall --commit > "$WORKDIR/apps.txt"
+grep -qE "nothing was removed|no installed applications" "$WORKDIR/apps.txt"
 
 sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore
 sudo udevadm settle
