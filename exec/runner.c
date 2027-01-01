@@ -380,6 +380,94 @@ static int run_tool(char *const argv[], const char *progress_label, int *exit_co
     return code == 0 ? 0 : -1;
 }
 
+/* Runs a tool with its stdout captured, animating a spinner while it works. */
+static int run_tool_capture(char *const argv[], const char *progress_label,
+                            int *exit_code_out, char **out_text) {
+    if (out_text) {
+        *out_text = NULL;
+    }
+    if (exit_code_out) {
+        *exit_code_out = -1;
+    }
+
+    char tmpl[] = "/tmp/partmgr-tool-XXXXXX";
+    int tmp_fd = mkstemp(tmpl);
+    if (tmp_fd < 0) {
+        perror("mkstemp");
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        close(tmp_fd);
+        unlink(tmpl);
+        return -1;
+    }
+    if (pid == 0) {
+        if (dup2(tmp_fd, STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        close(tmp_fd);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(tmp_fd);
+
+    int status = 0;
+    if (!progress_enabled()) {
+        if (waitpid(pid, &status, 0) < 0) {
+            perror("waitpid");
+            unlink(tmpl);
+            return -1;
+        }
+    } else {
+        for (;;) {
+            pid_t running = waitpid(pid, &status, WNOHANG);
+            if (running == pid) {
+                break;
+            }
+            if (running < 0) {
+                progress_end();
+                perror("waitpid");
+                unlink(tmpl);
+                return -1;
+            }
+            progress_spinner(progress_label);
+            usleep(100 * 1000);
+        }
+        progress_end();
+    }
+
+    int code = WIFEXITED(status) ? (int)WEXITSTATUS(status) : -1;
+    if (exit_code_out) {
+        *exit_code_out = code;
+    }
+
+    if (out_text) {
+        FILE *fp = fopen(tmpl, "r");
+        if (fp) {
+            if (fseek(fp, 0, SEEK_END) == 0) {
+                long size = ftell(fp);
+                if (size >= 0 && size <= 1024 * 1024 && fseek(fp, 0, SEEK_SET) == 0) {
+                    char *text = malloc((size_t)size + 1);
+                    if (text) {
+                        if (fread(text, 1, (size_t)size, fp) == (size_t)size) {
+                            text[size] = '\0';
+                            *out_text = text;
+                        } else {
+                            free(text);
+                        }
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+    unlink(tmpl);
+    return code == 0 ? 0 : -1;
+}
+
 static int wait_for_device_node(const char *path, int attempts) {
     for (int i = 0; i < attempts; i++) {
         struct stat st;
@@ -531,6 +619,132 @@ static int run_fsck_phase(const PartitionPlan *plan, uint32_t number, bool repai
     fprintf(stderr, "Drift by AArpotech 1: FSCK FAILED: %s on %s could not be repaired (%s)\n",
             target->fs_type, part_device, fsck_result_note(repair_code));
     return 1;
+}
+
+#define DEFRAG_THRESHOLD 50
+
+static int parse_fragmentation_score(const char *text, int *score) {
+    static const char needle[] = "Fragmentation score:";
+    const char *p = text ? strstr(text, needle) : NULL;
+    if (!p) {
+        return -1;
+    }
+    p += sizeof(needle) - 1;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (!isdigit((unsigned char)*p)) {
+        return -1;
+    }
+    int value = 0;
+    while (isdigit((unsigned char)*p)) {
+        value = value * 10 + (*p - '0');
+        p++;
+    }
+    *score = value;
+    return 0;
+}
+
+/* Measures ext4 fragmentation with e4defrag -c, and only on an explicit
+ * request and above the threshold, defragments. Data never moves otherwise. */
+static int run_defrag_phase(const PartitionPlan *plan, uint32_t number, bool run_flag) {
+    const PlanPartition *target = NULL;
+    for (size_t i = 0; i < plan->partition_count; i++) {
+        if (plan->partitions[i].number == number) {
+            target = &plan->partitions[i];
+            break;
+        }
+    }
+    if (!target) {
+        fprintf(stderr, "Drift by AArpotech 1: partition %u is not in the plan\n", number);
+        return 1;
+    }
+    if (strcmp(target->fs_type, "ext4") != 0) {
+        fprintf(stderr,
+                "Drift by AArpotech 1: DEFRAG supports ext4 partitions only; partition %u is %s\n",
+                number, target->fs_type[0] ? target->fs_type : "untyped");
+        return 1;
+    }
+
+    char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+    plan_partition_device(plan, number, part_device, sizeof(part_device));
+
+    if (wait_for_device_node(part_device, 30) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: DEFRAG FAILED: %s did not appear\n", part_device);
+        return 1;
+    }
+
+    /* Before measurement: e4defrag -c reads statistics and moves nothing. */
+    char *check_argv[4] = {"e4defrag", "-c", part_device, NULL};
+    char *before_text = NULL;
+    int before_code = -1;
+    printf("Drift by AArpotech 1: DEFRAG: measuring fragmentation on %s\n", part_device);
+    fflush(stdout);
+    if (run_tool_capture(check_argv, "Measuring fragmentation", &before_code, &before_text) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: DEFRAG FAILED: e4defrag -c on %s failed\n", part_device);
+        if (before_text) {
+            fputs(before_text, stderr);
+        }
+        free(before_text);
+        return 1;
+    }
+    int before_score = 0;
+    if (parse_fragmentation_score(before_text, &before_score) != 0) {
+        fprintf(stderr,
+                "Drift by AArpotech 1: DEFRAG: could not read a fragmentation score for %s\n",
+                part_device);
+        if (before_text) {
+            fputs(before_text, stderr);
+        }
+        free(before_text);
+        return 1;
+    }
+    free(before_text);
+
+    printf("Drift by AArpotech 1: DEFRAG: %s fragmentation score before: %d (threshold %d)\n",
+           part_device, before_score, DEFRAG_THRESHOLD);
+    if (before_score <= DEFRAG_THRESHOLD) {
+        printf("Drift by AArpotech 1: DEFRAG: %s is below the threshold; not defragmenting\n",
+               part_device);
+        return 0;
+    }
+    if (!run_flag) {
+        printf("Drift by AArpotech 1: DEFRAG: %s is above the threshold; "
+               "pass --defrag-run --commit to defragment it\n",
+               part_device);
+        return 0;
+    }
+
+    printf("Drift by AArpotech 1: DEFRAG: running e4defrag on %s\n", part_device);
+    fflush(stdout);
+    char *defrag_argv[3] = {"e4defrag", part_device, NULL};
+    char defrag_label[128];
+    snprintf(defrag_label, sizeof(defrag_label), "Defragmenting %s", part_device);
+    if (run_tool(defrag_argv, defrag_label, NULL) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: DEFRAG FAILED: e4defrag on %s failed\n", part_device);
+        return 1;
+    }
+
+    /* After measurement for the per-partition report. */
+    char *after_text = NULL;
+    int after_code = -1;
+    if (run_tool_capture(check_argv, "Measuring fragmentation", &after_code, &after_text) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: DEFRAG: after-measurement on %s failed\n", part_device);
+        free(after_text);
+        return 1;
+    }
+    int after_score = before_score;
+    bool after_known = parse_fragmentation_score(after_text, &after_score) == 0;
+    free(after_text);
+
+    if (after_known) {
+        printf("Drift by AArpotech 1: DEFRAG OK: %s fragmentation score before %d, after %d\n",
+               part_device, before_score, after_score);
+    } else {
+        printf("Drift by AArpotech 1: DEFRAG OK: %s defragmented; before score %d\n",
+               part_device, before_score);
+    }
+    return 0;
 }
 
 static int run_sfdisk(const char *device, const char *script_path) {
@@ -1206,6 +1420,9 @@ int main(int argc, char **argv) {
     bool fsck_mode = false;
     bool fsck_repair = false;
     int fsck_partition = 0;
+    bool defrag_mode = false;
+    bool defrag_run = false;
+    int defrag_partition = 0;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1232,6 +1449,11 @@ int main(int argc, char **argv) {
             fsck_partition = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--fsck-repair") == 0) {
             fsck_repair = true;
+        } else if (strcmp(argv[i], "--defrag") == 0 && i + 1 < argc) {
+            defrag_mode = true;
+            defrag_partition = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--defrag-run") == 0) {
+            defrag_run = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -1246,11 +1468,12 @@ int main(int argc, char **argv) {
                 "Usage:\n"
                 "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--mkfs] [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --plan plan.json --fsck NUM [--fsck-repair] --commit [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --plan plan.json --defrag NUM [--defrag-run] [--commit]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -1274,12 +1497,27 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Refusing fsck in dry-run: checking and repairing require --commit\n");
             return 1;
         }
-        if (fsck_repair && (restore || inspect || analyze || boot_clean || mkfs)) {
-            fprintf(stderr, "--fsck-repair cannot be combined with --restore, --inspect, --analyze, --boot-clean, or --mkfs\n");
+        if (fsck_repair && (restore || inspect || analyze || boot_clean || mkfs || defrag_mode)) {
+            fprintf(stderr, "--fsck-repair cannot be combined with --restore, --inspect, --analyze, --boot-clean, --mkfs, or --defrag\n");
             return 2;
         }
-        if (restore || inspect || analyze || boot_clean || mkfs) {
-            fprintf(stderr, "--fsck cannot be combined with --restore, --inspect, --analyze, --boot-clean, or --mkfs\n");
+        if (restore || inspect || analyze || boot_clean || mkfs || defrag_mode) {
+            fprintf(stderr, "--fsck cannot be combined with --restore, --inspect, --analyze, --boot-clean, --mkfs, or --defrag\n");
+            return 2;
+        }
+    }
+
+    if (defrag_mode) {
+        if (defrag_partition < 1) {
+            fprintf(stderr, "--defrag needs a partition number of at least 1\n");
+            return 2;
+        }
+        if (defrag_run && !commit) {
+            fprintf(stderr, "Refusing to move data in dry-run: defragmenting requires --defrag-run together with --commit\n");
+            return 1;
+        }
+        if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode) {
+            fprintf(stderr, "--defrag cannot be combined with --restore, --inspect, --analyze, --boot-clean, --mkfs, or --fsck\n");
             return 2;
         }
     }
@@ -1311,7 +1549,9 @@ int main(int argc, char **argv) {
         return run_analyze(device);
     }
 
-    if (commit || restore) {
+    /* e4defrag requires a mounted filesystem, so the in-use guard (which refuses
+     * mounted devices) does not apply to the defrag phase. */
+    if ((commit || restore) && !defrag_mode) {
         char usage_reason[256];
         int usage_rc = usage_check(device, usage_reason, sizeof(usage_reason));
         if (usage_rc != 0) {
@@ -1372,6 +1612,12 @@ int main(int argc, char **argv) {
 
     if (fsck_mode) {
         int rc = run_fsck_phase(&plan, (uint32_t)fsck_partition, fsck_repair);
+        close(fd);
+        return rc;
+    }
+
+    if (defrag_mode) {
+        int rc = run_defrag_phase(&plan, (uint32_t)defrag_partition, defrag_run);
         close(fd);
         return rc;
     }

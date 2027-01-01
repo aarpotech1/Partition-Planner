@@ -67,6 +67,15 @@ sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" --fsck 2 --commi
 grep -q "FSCK OK" "$WORKDIR/fsck.txt"
 grep -q "is clean" "$WORKDIR/fsck.txt"
 
+# Defrag: measures a mounted ext4, and skips below the threshold without moving data.
+mkdir -p "$WORKDIR/mnt"
+sudo mount "${LOOP}p2" "$WORKDIR/mnt"
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" --defrag 2 \
+    > "$WORKDIR/defrag.txt"
+grep -q "fragmentation score before" "$WORKDIR/defrag.txt"
+grep -q "not defragmenting" "$WORKDIR/defrag.txt"
+sudo umount "${LOOP}p2"
+
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
 if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
     echo "ERROR: boot-clean ran without --commit" >&2
