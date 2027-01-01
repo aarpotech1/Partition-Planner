@@ -1323,6 +1323,184 @@ static int run_defrag_phase(const PartitionPlan *plan, uint32_t number, bool run
     return 0;
 }
 
+/* LUKS support: guided cryptsetup operations on a plan partition. */
+
+static bool valid_mapper_name(const char *name) {
+    if (!name || !name[0] || strlen(name) >= 100) {
+        return false;
+    }
+    for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
+        if (!isalnum(*c) && *c != '_' && *c != '.' && *c != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int partition_has_luks_header(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        return -1;
+    }
+    unsigned char magic[6];
+    bool has = pread_exact(fd, magic, sizeof(magic), 0) == 0 &&
+               memcmp(magic, "LUKS\xba\xbe", 6) == 0;
+    close(fd);
+    return has ? 1 : 0;
+}
+
+static const PlanPartition *luks_target(const PartitionPlan *plan, uint32_t number,
+                                        char part_device[PARTMGR_DEVICE_PATH_MAX + 32]) {
+    for (size_t i = 0; i < plan->partition_count; i++) {
+        if (plan->partitions[i].number == number) {
+            plan_partition_device(plan, number, part_device, PARTMGR_DEVICE_PATH_MAX + 32);
+            return &plan->partitions[i];
+        }
+    }
+    fprintf(stderr, "Drift by AArpotech 1: partition %u is not in the plan\n", number);
+    return NULL;
+}
+
+static void default_mapper_name(const char *part_device, char *out, size_t out_size) {
+    const char *base = strrchr(part_device, '/');
+    base = base ? base + 1 : part_device;
+    snprintf(out, out_size, "drift-%s", base);
+}
+
+static int run_luks_encrypt(const PartitionPlan *plan, uint32_t number,
+                            const char *key_file, const char *mapper_name) {
+    char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+    if (!luks_target(plan, number, part_device)) {
+        return 1;
+    }
+    if (wait_for_device_node(part_device, 30) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: %s did not appear\n", part_device);
+        return 1;
+    }
+    int has_luks = partition_has_luks_header(part_device);
+    if (has_luks < 0) {
+        fprintf(stderr, "Drift by AArpotech 1: cannot read %s: %s\n", part_device,
+                strerror(errno));
+        return 1;
+    }
+    if (has_luks) {
+        fprintf(stderr, "Drift by AArpotech 1: refusing to re-initialize %s: "
+                        "it already carries a LUKS header\n",
+                part_device);
+        return 1;
+    }
+
+    char mapper[128];
+    if (mapper_name) {
+        snprintf(mapper, sizeof(mapper), "%s", mapper_name);
+    } else {
+        default_mapper_name(part_device, mapper, sizeof(mapper));
+    }
+    if (!valid_mapper_name(mapper)) {
+        fprintf(stderr, "Invalid mapper name: %s\n", mapper);
+        return 1;
+    }
+
+    printf("Drift by AArpotech 1: LUKS: initializing %s with cryptsetup luksFormat\n",
+           part_device);
+    fflush(stdout);
+    char *argv[8];
+    int argc = 0;
+    argv[argc++] = (char *)"cryptsetup";
+    argv[argc++] = (char *)"luksFormat";
+    argv[argc++] = (char *)"-q";
+    char key_option[] = "--key-file";
+    if (key_file) {
+        argv[argc++] = key_option;
+        argv[argc++] = (char *)key_file;
+    }
+    argv[argc++] = part_device;
+    argv[argc] = NULL;
+    if (run_tool(argv, "Initializing LUKS", NULL) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: cryptsetup could not "
+                        "initialize %s\n", part_device);
+        return 1;
+    }
+    printf("Drift by AArpotech 1: LUKS OK: %s initialized with LUKS; "
+           "open it with --open-encrypted %u --mapper-name %s\n",
+           part_device, number, mapper);
+    return 0;
+}
+
+static int run_luks_open(const PartitionPlan *plan, uint32_t number,
+                         const char *key_file, const char *mapper_name) {
+    char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+    if (!luks_target(plan, number, part_device)) {
+        return 1;
+    }
+    if (wait_for_device_node(part_device, 30) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: %s did not appear\n", part_device);
+        return 1;
+    }
+
+    char mapper[128];
+    if (mapper_name) {
+        snprintf(mapper, sizeof(mapper), "%s", mapper_name);
+    } else {
+        default_mapper_name(part_device, mapper, sizeof(mapper));
+    }
+    if (!valid_mapper_name(mapper)) {
+        fprintf(stderr, "Invalid mapper name: %s\n", mapper);
+        return 1;
+    }
+    char mapper_path[256];
+    snprintf(mapper_path, sizeof(mapper_path), "/dev/mapper/%s", mapper);
+    struct stat st;
+    if (stat(mapper_path, &st) == 0) {
+        fprintf(stderr, "Drift by AArpotech 1: refusing to open: %s is already mapped\n",
+                mapper_path);
+        return 1;
+    }
+
+    printf("Drift by AArpotech 1: LUKS: opening %s as %s\n", part_device, mapper);
+    fflush(stdout);
+    char *argv[8];
+    int argc = 0;
+    argv[argc++] = (char *)"cryptsetup";
+    argv[argc++] = (char *)"open";
+    char key_option[] = "--key-file";
+    if (key_file) {
+        argv[argc++] = key_option;
+        argv[argc++] = (char *)key_file;
+    }
+    argv[argc++] = part_device;
+    argv[argc++] = mapper;
+    argv[argc] = NULL;
+    if (run_tool(argv, "Opening encrypted partition", NULL) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: cryptsetup could not open %s\n",
+                part_device);
+        return 1;
+    }
+    printf("Drift by AArpotech 1: LUKS OK: %s mapped at %s\n", part_device, mapper_path);
+    return 0;
+}
+
+static int run_luks_close(const char *mapper_name) {
+    if (!valid_mapper_name(mapper_name)) {
+        fprintf(stderr, "Invalid mapper name: %s\n", mapper_name);
+        return 1;
+    }
+    char mapper_path[256];
+    snprintf(mapper_path, sizeof(mapper_path), "/dev/mapper/%s", mapper_name);
+    struct stat st;
+    if (stat(mapper_path, &st) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: %s is not mapped\n", mapper_path);
+        return 1;
+    }
+    char *argv[4] = {(char *)"cryptsetup", (char *)"close", (char *)mapper_name, NULL};
+    if (run_tool(argv, "Closing encrypted partition", NULL) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: LUKS FAILED: could not close %s\n", mapper_name);
+        return 1;
+    }
+    printf("Drift by AArpotech 1: LUKS OK: unmapped %s\n", mapper_path);
+    return 0;
+}
+
 static int run_sfdisk(const char *device, const char *script_path) {
     int in_fd = open(script_path, O_RDONLY);
     if (in_fd < 0) {
@@ -2004,6 +2182,11 @@ int main(int argc, char **argv) {
     bool find_duplicates = false;
     bool encrypt_backups = false;
     bool decrypt_backups = false;
+    bool luks_encrypt = false;
+    bool luks_open = false;
+    const char *close_encrypted = NULL;
+    const char *mapper_name = NULL;
+    int luks_partition = 0;
     const char *key_file = NULL;
     FindOptions find_options;
     memset(&find_options, 0, sizeof(find_options));
@@ -2052,6 +2235,16 @@ int main(int argc, char **argv) {
             decrypt_backups = true;
         } else if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
             key_file = argv[++i];
+        } else if (strcmp(argv[i], "--encrypt-partition") == 0 && i + 1 < argc) {
+            luks_encrypt = true;
+            luks_partition = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--open-encrypted") == 0 && i + 1 < argc) {
+            luks_open = true;
+            luks_partition = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--close-encrypted") == 0 && i + 1 < argc) {
+            close_encrypted = argv[++i];
+        } else if (strcmp(argv[i], "--mapper-name") == 0 && i + 1 < argc) {
+            mapper_name = argv[++i];
         } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
             snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
             find_options.have_root = true;
@@ -2123,10 +2316,13 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --analyze\n"
                 "  %s --app-uninstall --commit\n"
                 "  %s (--encrypt-backups | --decrypt-backups) --backup-dir DIR [--key-file FILE]\n"
+                "  %s --device /dev/loopN --plan plan.json --encrypt-partition NUM --commit [--key-file FILE] [--mapper-name NAME]\n"
+                "  %s --device /dev/loopN --plan plan.json --open-encrypted NUM [--key-file FILE] [--mapper-name NAME]\n"
+                "  %s --close-encrypted MAPPER-NAME\n"
                 "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
                 "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -2141,6 +2337,44 @@ int main(int argc, char **argv) {
             return 1;
         }
         return run_app_uninstall();
+    }
+
+    if (luks_encrypt || luks_open || close_encrypted) {
+        if ((luks_encrypt ? 1 : 0) + (luks_open ? 1 : 0) + (close_encrypted ? 1 : 0) > 1) {
+            fprintf(stderr, "Choose one of --encrypt-partition, --open-encrypted, or --close-encrypted\n");
+            return 2;
+        }
+        if (mapper_name && !valid_mapper_name(mapper_name)) {
+            fprintf(stderr, "Invalid mapper name: %s\n", mapper_name);
+            return 2;
+        }
+        if (close_encrypted) {
+            if (device || plan_path || restore || inspect || analyze || boot_clean || mkfs ||
+                fsck_mode || defrag_mode || app_uninstall || encrypt_backups ||
+                decrypt_backups || find_files || find_duplicates) {
+                fprintf(stderr, "--close-encrypted takes no --device and cannot be combined with other modes\n");
+                return 2;
+            }
+            return run_luks_close(close_encrypted);
+        }
+        if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode || defrag_mode ||
+            app_uninstall || encrypt_backups || decrypt_backups || find_files ||
+            find_duplicates) {
+            fprintf(stderr, "--encrypt-partition and --open-encrypted cannot be combined with other modes\n");
+            return 2;
+        }
+        if (luks_partition < 1) {
+            fprintf(stderr, "--encrypt-partition and --open-encrypted need a partition number of at least 1\n");
+            return 2;
+        }
+        if (!plan_path || !device) {
+            fprintf(stderr, "--encrypt-partition and --open-encrypted require --plan and --device\n");
+            return 2;
+        }
+        if (luks_encrypt && !commit) {
+            fprintf(stderr, "Refusing in dry-run: initializing LUKS requires --commit\n");
+            return 1;
+        }
     }
 
     if (encrypt_backups || decrypt_backups) {
@@ -2361,6 +2595,18 @@ int main(int argc, char **argv) {
 
     if (find_duplicates) {
         int rc = run_find_duplicates(&find_options, &plan);
+        close(fd);
+        return rc;
+    }
+
+    if (luks_encrypt) {
+        int rc = run_luks_encrypt(&plan, (uint32_t)luks_partition, key_file, mapper_name);
+        close(fd);
+        return rc;
+    }
+
+    if (luks_open) {
+        int rc = run_luks_open(&plan, (uint32_t)luks_partition, key_file, mapper_name);
         close(fd);
         return rc;
     }

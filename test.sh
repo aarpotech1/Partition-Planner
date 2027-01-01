@@ -100,6 +100,33 @@ grep -q "2 identical file(s)" "$WORKDIR/dupes.txt"
 grep -q "6 byte(s) wasted" "$WORKDIR/dupes.txt"
 sudo umount "${LOOP}p2"
 
+# LUKS: refuses dry-run, initializes with a key file, opens, and closes.
+if command -v cryptsetup >/dev/null 2>&1; then
+    echo "drift-luks-passphrase" > "$WORKDIR/lukskey"
+    if sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+            --encrypt-partition 2; then
+        echo "ERROR: encrypt-partition ran during dry-run" >&2
+        exit 1
+    fi
+    sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+        --encrypt-partition 2 --commit --key-file "$WORKDIR/lukskey" > "$WORKDIR/luks.txt"
+    grep -q "LUKS OK" "$WORKDIR/luks.txt"
+    sudo cryptsetup isLuks "${LOOP}p2"
+    if sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+            --encrypt-partition 2 --commit --key-file "$WORKDIR/lukskey" 2>/dev/null; then
+        echo "ERROR: re-initializing an existing LUKS was allowed" >&2
+        exit 1
+    fi
+    sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+        --open-encrypted 2 --key-file "$WORKDIR/lukskey" --mapper-name drift-test \
+        > "$WORKDIR/open.txt"
+    grep -q "mapped at /dev/mapper/drift-test" "$WORKDIR/open.txt"
+    test -e /dev/mapper/drift-test
+    sudo ./exec/runner --close-encrypted drift-test > "$WORKDIR/close.txt"
+    grep -q "unmapped" "$WORKDIR/close.txt"
+    test ! -e /dev/mapper/drift-test
+fi
+
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
 if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
     echo "ERROR: boot-clean ran without --commit" >&2
