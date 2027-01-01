@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import dataclass, field
 from typing import List
 
@@ -223,6 +224,36 @@ class OperationAction(argparse.Action):
         setattr(namespace, self.dest, operations)
 
 
+def validate_plan_name(name: str) -> str:
+    """Checks a saved-plan name and returns it, raising ValueError otherwise."""
+    import re
+
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", name) or name in (".", ".."):
+        raise ValueError(
+            "Plan names may only contain letters, digits, dots, dashes, and underscores"
+        )
+    return name
+
+
+def plans_directory() -> str:
+    home = os.environ.get("HOME")
+    if not home:
+        home = os.path.expanduser("~")
+    return os.path.join(home, ".drift", "plans")
+
+
+def save_named_plan(name: str, payload: str) -> str:
+    """Stores a staged plan as JSON under the plans directory; returns its path."""
+    validate_plan_name(name)
+    directory = plans_directory()
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, f"{name}.json")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(payload)
+    return path
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="Drift by AArpotech 1",
@@ -256,6 +287,11 @@ def main() -> None:
         help="Stage a size change while retaining the partition start, label, and filesystem type",
     )
     parser.add_argument("--out", help="Write JSON plan to file instead of stdout")
+    parser.add_argument(
+        "--save-plan",
+        metavar="NAME",
+        help="Store the staged plan under this name in the plans directory (~/.drift/plans)",
+    )
     args = parser.parse_args()
 
     plan = DiskPlan(device=args.device, size_bytes=args.size_mib * MIB)
@@ -275,6 +311,13 @@ def main() -> None:
         payload = json.dumps(plan.to_plan_dict(), indent=2, ensure_ascii=False) + "\n"
     except (ValueError, UnicodeEncodeError) as exc:
         parser.error(str(exc))
+
+    if args.save_plan:
+        try:
+            saved_path = save_named_plan(args.save_plan, payload)
+        except (ValueError, UnicodeEncodeError) as exc:
+            parser.error(str(exc))
+        print(f"Saved plan '{args.save_plan}' to {saved_path}")
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

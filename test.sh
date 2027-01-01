@@ -152,6 +152,25 @@ grep -q "COMMIT OK" "$WORKDIR/clone-scaled.txt"
 sudo udevadm settle
 test "$(lsblk -nr -o PARTN "$LOOP3" | awk 'NF { print $1 }')" = "2"
 
+# Named plans: save from the planner, list, and reuse via --use-plan.
+PLANS_HOME="$WORKDIR/home"
+mkdir -p "$PLANS_HOME"
+HOME="$PLANS_HOME" python3 core/planner.py --device "$LOOP" --size-mib 256 \
+    --add 1:64:boot:ext4 --save-plan example > "$WORKDIR/save.txt"
+grep -q "Saved plan 'example'" "$WORKDIR/save.txt"
+test -s "$PLANS_HOME/.drift/plans/example.json"
+sudo env HOME="$PLANS_HOME" ./exec/runner --list-plans > "$WORKDIR/plans.txt"
+grep -q "example  device=$LOOP" "$WORKDIR/plans.txt"
+grep -q "operations=1" "$WORKDIR/plans.txt"
+sudo env HOME="$PLANS_HOME" ./exec/runner --device "$LOOP" --use-plan example \
+    > "$WORKDIR/useplan.txt"
+grep -q "DRY-RUN OK" "$WORKDIR/useplan.txt"
+if sudo env HOME="$PLANS_HOME" ./exec/runner --device "$LOOP" --use-plan nope \
+        > /dev/null 2>&1; then
+    echo "ERROR: --use-plan accepted an unknown name" >&2
+    exit 1
+fi
+
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
 if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
     echo "ERROR: boot-clean ran without --commit" >&2

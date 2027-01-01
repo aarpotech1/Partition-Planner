@@ -12,6 +12,7 @@
 #include <linux/fs.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <pwd.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2245,6 +2246,92 @@ static int build_clone_plan(PartitionPlan *plan,
     return 0;
 }
 
+/* Named plan storage: ~/.drift/plans/<NAME>.json, listed and reused by name. */
+
+static bool valid_plan_name(const char *name) {
+    if (!name || !name[0] || strlen(name) >= 100) {
+        return false;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        return false;
+    }
+    for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
+        if (!isalnum(*c) && *c != '_' && *c != '.' && *c != '-') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int plans_directory(char *out, size_t out_size) {
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) {
+        struct passwd *pw = getpwuid(getuid());
+        if (!pw || !pw->pw_dir || !pw->pw_dir[0]) {
+            return -1;
+        }
+        home = pw->pw_dir;
+    }
+    snprintf(out, out_size, "%s/.drift/plans", home);
+    return 0;
+}
+
+typedef struct {
+    char name[128];
+} PlanName;
+
+static int compare_plan_names(const void *left, const void *right) {
+    return strcmp(((const PlanName *)left)->name, ((const PlanName *)right)->name);
+}
+
+static int run_list_plans(void) {
+    char dir[512];
+    if (plans_directory(dir, sizeof(dir)) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: cannot determine the plans directory\n");
+        return 1;
+    }
+    DIR *dirp = opendir(dir);
+    if (!dirp) {
+        printf("Drift by AArpotech 1: no saved plans (no plans directory at %s)\n", dir);
+        return 0;
+    }
+    PlanName names[512];
+    size_t count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dirp)) != NULL && count < 512) {
+        size_t len = strlen(entry->d_name);
+        if (len < 6 || strcmp(entry->d_name + len - 5, ".json") != 0) {
+            continue;
+        }
+        snprintf(names[count].name, sizeof(names[count].name), "%.*s",
+                 (int)(len - 5), entry->d_name);
+        count++;
+    }
+    closedir(dirp);
+    qsort(names, count, sizeof(PlanName), compare_plan_names);
+
+    printf("Drift by AArpotech 1: %zu saved plan(s) in %s\n", count, dir);
+    for (size_t i = 0; i < count; i++) {
+        char path[600];
+        snprintf(path, sizeof(path), "%s/%s.json", dir, names[i].name);
+        PartitionPlan plan;
+        char error[256] = {0};
+        if (plan_load_json(path, &plan, error, sizeof(error)) != 0) {
+            printf("  %s  (unreadable: %s)\n", names[i].name, error);
+            continue;
+        }
+        char size_text[32];
+        format_size(plan.size_bytes, size_text, sizeof(size_text));
+        if (plan.operation_count > 0) {
+            printf("  %s  device=%s size=%s operations=%zu\n",
+                   names[i].name, plan.device, size_text, plan.operation_count);
+        } else {
+            printf("  %s  device=%s size=%s\n", names[i].name, plan.device, size_text);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *device = NULL;
     const char *plan_path = NULL;
@@ -2275,6 +2362,8 @@ int main(int argc, char **argv) {
     bool clone_table = false;
     const char *source_device = NULL;
     bool scale_to_target = false;
+    bool list_plans = false;
+    const char *use_plan_name = NULL;
     FindOptions find_options;
     memset(&find_options, 0, sizeof(find_options));
     find_options.newer_than_days = -1;
@@ -2338,6 +2427,10 @@ int main(int argc, char **argv) {
             source_device = argv[++i];
         } else if (strcmp(argv[i], "--scale") == 0) {
             scale_to_target = true;
+        } else if (strcmp(argv[i], "--list-plans") == 0) {
+            list_plans = true;
+        } else if (strcmp(argv[i], "--use-plan") == 0 && i + 1 < argc) {
+            use_plan_name = argv[++i];
         } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
             snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
             find_options.have_root = true;
@@ -2396,6 +2489,45 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (list_plans) {
+        if (device || plan_path || use_plan_name || restore || inspect || analyze ||
+            boot_clean || mkfs || fsck_mode || defrag_mode || app_uninstall ||
+            encrypt_backups || decrypt_backups || find_files || find_duplicates ||
+            luks_encrypt || luks_open || close_encrypted || clone_table) {
+            fprintf(stderr, "--list-plans takes no --device and cannot be combined with other modes\n");
+            return 2;
+        }
+        return run_list_plans();
+    }
+
+    if (use_plan_name) {
+        if (plan_path) {
+            fprintf(stderr, "Choose either --plan or --use-plan, not both\n");
+            return 2;
+        }
+        if (clone_table) {
+            fprintf(stderr, "--clone-table does not take a plan; it stages its own\n");
+            return 2;
+        }
+        if (!valid_plan_name(use_plan_name)) {
+            fprintf(stderr, "Invalid plan name: %s\n", use_plan_name);
+            return 2;
+        }
+        char plans_dir[512];
+        if (plans_directory(plans_dir, sizeof(plans_dir)) != 0) {
+            fprintf(stderr, "Cannot determine the plans directory\n");
+            return 1;
+        }
+        static char resolved_plan[600];
+        snprintf(resolved_plan, sizeof(resolved_plan), "%s/%s.json", plans_dir, use_plan_name);
+        struct stat st;
+        if (stat(resolved_plan, &st) != 0) {
+            fprintf(stderr, "No saved plan named '%s' at %s\n", use_plan_name, resolved_plan);
+            return 1;
+        }
+        plan_path = resolved_plan;
+    }
+
     if (!device || (commit && restore) ||
         (!restore && !plan_path && !inspect && !boot_clean && !clone_table)) {
         fprintf(stderr,
@@ -2414,10 +2546,12 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --plan plan.json --open-encrypted NUM [--key-file FILE] [--mapper-name NAME]\n"
                 "  %s --close-encrypted MAPPER-NAME\n"
                 "  %s --device /dev/loopN --source-device /dev/loopM --clone-table [--scale] [--commit]\n"
+                "  %s --list-plans\n"
+                "  (--use-plan NAME can replace --plan plan.json in any plan-driven mode above)\n"
                 "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
                 "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 

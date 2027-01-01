@@ -1,6 +1,9 @@
+import json
+import os
+import tempfile
 import unittest
 
-from core.planner import DiskPlan, MIB
+from core.planner import DiskPlan, MIB, save_named_plan, validate_plan_name
 
 
 class DiskPlanTests(unittest.TestCase):
@@ -59,6 +62,34 @@ class DiskPlanTests(unittest.TestCase):
         self.assertIn("/dev/loop0p2 : start=", script)
         self.assertIn(chr(92) + '"data"' + chr(92) + '"', script)
         self.assertNotIn("/dev/loop0p1 :", script)
+
+
+class NamedPlanTests(unittest.TestCase):
+    def test_save_named_plan_writes_json_to_plans_directory(self):
+        with tempfile.TemporaryDirectory() as home:
+            old_home = os.environ.get("HOME")
+            os.environ["HOME"] = home
+            try:
+                plan = DiskPlan(device="/dev/loop0", size_bytes=256 * MIB)
+                plan.add_partition(1, 64, label="boot")
+                path = save_named_plan("example",
+                                       json.dumps(plan.to_plan_dict(), indent=2) + "\n")
+                self.assertIn(os.path.join(".drift", "plans", "example.json"), path)
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["device"], "/dev/loop0")
+                mode = os.stat(path).st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+            finally:
+                if old_home is None:
+                    del os.environ["HOME"]
+                else:
+                    os.environ["HOME"] = old_home
+
+    def test_invalid_plan_names_are_rejected(self):
+        for name in ("", "../evil", "a/b", "with space", ".", ".."):
+            with self.assertRaises(ValueError):
+                validate_plan_name(name)
+        self.assertEqual(validate_plan_name("boot-1.0"), "boot-1.0")
 
 
 if __name__ == "__main__":
