@@ -1,0 +1,25 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev e2fsprogs cryptsetup udev
+
+      - name: Build
+        run: make
+
+      - name: Planner unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Linux integration test
+        run: sudo -E bash test.sh
