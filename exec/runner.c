@@ -2161,6 +2161,90 @@ static int run_inspect(const char *device) {
     return 0;
 }
 
+/* Table cloning: stage a plan from a source device's current GPT layout.
+ * Only the layout is staged; partition contents are never copied. */
+
+#define CLONE_MIB (1024ULL * 1024)
+
+static int compare_device_start(const void *left, const void *right) {
+    const DevicePartition *a = left;
+    const DevicePartition *b = right;
+    if (a->start_lba != b->start_lba) {
+        return a->start_lba < b->start_lba ? -1 : 1;
+    }
+    return 0;
+}
+
+static int build_clone_plan(PartitionPlan *plan,
+                            const char *target_device,
+                            uint64_t target_size,
+                            uint32_t target_sector,
+                            const DevicePartition *source,
+                            size_t source_count,
+                            uint64_t source_size,
+                            uint32_t source_sector,
+                            bool scale,
+                            char *error,
+                            size_t error_size) {
+    memset(plan, 0, sizeof(*plan));
+    snprintf(plan->device, sizeof(plan->device), "%s", target_device);
+    plan->size_bytes = target_size;
+    plan->sector_size = target_sector;
+
+    if (!scale && source_count > 0 && source_sector != target_sector) {
+        snprintf(error, error_size,
+                 "source and target sector sizes differ (%u vs %u); pass --scale",
+                 source_sector, target_sector);
+        return -1;
+    }
+
+    DevicePartition sorted[PARTMGR_MAX_PARTITIONS];
+    if (source_count > 0) {
+        memcpy(sorted, source, source_count * sizeof(DevicePartition));
+        qsort(sorted, source_count, sizeof(DevicePartition), compare_device_start);
+    }
+
+    if (!scale) {
+        for (size_t i = 0; i < source_count; i++) {
+            plan->partitions[i].number = sorted[i].number;
+            plan->partitions[i].start_lba = sorted[i].start_lba;
+            plan->partitions[i].end_lba = sorted[i].end_lba;
+            snprintf(plan->partitions[i].label, sizeof(plan->partitions[i].label),
+                     "%s", sorted[i].label);
+        }
+        plan->partition_count = source_count;
+        plan->operation_count = source_count > 0 ? source_count : 1;
+        return 0;
+    }
+
+    if (source_size == 0 || source_count == 0) {
+        snprintf(error, error_size, "the source device has no layout to scale");
+        return -1;
+    }
+    uint64_t align = CLONE_MIB / target_sector;
+    uint64_t first = ((CLONE_MIB / target_sector + align - 1) / align) * align;
+    uint64_t cursor = first;
+    for (size_t i = 0; i < source_count; i++) {
+        uint64_t src_lbas = sorted[i].end_lba - sorted[i].start_lba + 1;
+        uint64_t new_lbas = (src_lbas * target_size) / source_size;
+        new_lbas -= new_lbas % align;
+        if (new_lbas < align) {
+            new_lbas = align;
+        }
+        uint64_t start = cursor;
+        uint64_t end = start + new_lbas - 1;
+        cursor = end + 1;
+        plan->partitions[i].number = sorted[i].number;
+        plan->partitions[i].start_lba = start;
+        plan->partitions[i].end_lba = end;
+        snprintf(plan->partitions[i].label, sizeof(plan->partitions[i].label),
+                 "%s", sorted[i].label);
+    }
+    plan->partition_count = source_count;
+    plan->operation_count = source_count;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *device = NULL;
     const char *plan_path = NULL;
@@ -2188,6 +2272,9 @@ int main(int argc, char **argv) {
     const char *mapper_name = NULL;
     int luks_partition = 0;
     const char *key_file = NULL;
+    bool clone_table = false;
+    const char *source_device = NULL;
+    bool scale_to_target = false;
     FindOptions find_options;
     memset(&find_options, 0, sizeof(find_options));
     find_options.newer_than_days = -1;
@@ -2245,6 +2332,12 @@ int main(int argc, char **argv) {
             close_encrypted = argv[++i];
         } else if (strcmp(argv[i], "--mapper-name") == 0 && i + 1 < argc) {
             mapper_name = argv[++i];
+        } else if (strcmp(argv[i], "--clone-table") == 0) {
+            clone_table = true;
+        } else if (strcmp(argv[i], "--source-device") == 0 && i + 1 < argc) {
+            source_device = argv[++i];
+        } else if (strcmp(argv[i], "--scale") == 0) {
+            scale_to_target = true;
         } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
             snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
             find_options.have_root = true;
@@ -2303,7 +2396,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) || (!restore && !plan_path && !inspect && !boot_clean)) {
+    if (!device || (commit && restore) ||
+        (!restore && !plan_path && !inspect && !boot_clean && !clone_table)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
@@ -2319,10 +2413,11 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --plan plan.json --encrypt-partition NUM --commit [--key-file FILE] [--mapper-name NAME]\n"
                 "  %s --device /dev/loopN --plan plan.json --open-encrypted NUM [--key-file FILE] [--mapper-name NAME]\n"
                 "  %s --close-encrypted MAPPER-NAME\n"
+                "  %s --device /dev/loopN --source-device /dev/loopM --clone-table [--scale] [--commit]\n"
                 "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
                 "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -2531,9 +2626,63 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (clone_table) {
+        if (!source_device) {
+            fprintf(stderr, "--clone-table requires --source-device\n");
+            return 2;
+        }
+        if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode || defrag_mode ||
+            app_uninstall || encrypt_backups || decrypt_backups || find_files ||
+            find_duplicates || luks_encrypt || luks_open || close_encrypted) {
+            fprintf(stderr, "--clone-table cannot be combined with other modes\n");
+            return 2;
+        }
+        if (strcmp(source_device, device) == 0) {
+            fprintf(stderr, "--clone-table needs different source and target devices\n");
+            return 2;
+        }
+    }
+
+    DevicePartition clone_source[PARTMGR_MAX_PARTITIONS];
+    size_t clone_source_count = 0;
+    uint64_t clone_source_size = 0;
+    uint32_t clone_source_sector = 512;
+    if (clone_table) {
+        int source_fd = open(source_device, O_RDONLY);
+        if (source_fd < 0) {
+            fprintf(stderr, "Cannot open source %s for reading: %s\n", source_device,
+                    strerror(errno));
+            return 1;
+        }
+        uint64_t source_size = 0;
+        int source_sector = 0;
+        if (ioctl(source_fd, BLKGETSIZE64, &source_size) < 0 ||
+            ioctl(source_fd, BLKSSZGET, &source_sector) < 0 ||
+            source_size == 0 || source_sector <= 0) {
+            fprintf(stderr, "Invalid block device size or sector size on %s\n", source_device);
+            close(source_fd);
+            return 1;
+        }
+        char layout_error[256] = {0};
+        if (read_gpt_layout(source_fd, source_size, (uint32_t)source_sector, clone_source,
+                            PARTMGR_MAX_PARTITIONS, &clone_source_count, layout_error,
+                            sizeof(layout_error)) != 0) {
+            fprintf(stderr, "Could not read the layout of %s: %s\n", source_device,
+                    layout_error);
+            close(source_fd);
+            return 1;
+        }
+        clone_source_size = source_size;
+        clone_source_sector = (uint32_t)source_sector;
+        close(source_fd);
+        printf("Drift by AArpotech 1: CLONE: read %zu partition(s) from %s\n",
+               clone_source_count, source_device);
+    }
+
     PartitionPlan plan;
     char plan_error[256] = {0};
-    if (!restore && !boot_clean && plan_load_json(plan_path, &plan, plan_error, sizeof(plan_error)) != 0) {
+    if (!restore && !boot_clean && !clone_table && plan_path &&
+        plan_load_json(plan_path, &plan, plan_error, sizeof(plan_error)) != 0) {
         fprintf(stderr, "%s\n", plan_error[0] ? plan_error : "Could not read transaction plan");
         return 1;
     }
@@ -2566,6 +2715,17 @@ int main(int argc, char **argv) {
         int rc = run_boot_clean(fd, device, size_bytes, (uint32_t)sector_size, backup_dir);
         close(fd);
         return rc;
+    }
+
+    if (clone_table) {
+        if (build_clone_plan(&plan, device, size_bytes, (uint32_t)sector_size,
+                             clone_source, clone_source_count, clone_source_size,
+                             clone_source_sector, scale_to_target,
+                             plan_error, sizeof(plan_error)) != 0) {
+            fprintf(stderr, "Cannot stage the cloned layout: %s\n", plan_error);
+            close(fd);
+            return 1;
+        }
     }
 
     if (plan_validate(&plan, device, size_bytes, (uint32_t)sector_size,

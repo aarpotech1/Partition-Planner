@@ -7,11 +7,15 @@ python3 -m unittest discover -s tests -v
 WORKDIR="$(mktemp -d)"
 IMG="$WORKDIR/disk.img"
 LOOP=""
+LOOP2=""
+LOOP3=""
 
 cleanup() {
-    if [[ -n "$LOOP" ]]; then
-        sudo losetup -d "$LOOP" || true
-    fi
+    for dev in "$LOOP" "$LOOP2" "$LOOP3"; do
+        if [[ -n "$dev" ]]; then
+            sudo losetup -d "$dev" 2>/dev/null || true
+        fi
+    done
     sudo rm -rf "$WORKDIR/backup" 2>/dev/null || true
     rm -rf "$WORKDIR"
 }
@@ -126,6 +130,27 @@ if command -v cryptsetup >/dev/null 2>&1; then
     grep -q "unmapped" "$WORKDIR/close.txt"
     test ! -e /dev/mapper/drift-test
 fi
+
+# Table cloning: dry-run diff, commit to a same-size target, and scaled clone.
+truncate -s 256M "$WORKDIR/target.img"
+LOOP2="$(sudo losetup --show -Pf "$WORKDIR/target.img")"
+sudo ./exec/runner --device "$LOOP2" --source-device "$LOOP" --clone-table \
+    > "$WORKDIR/clone-dry.txt"
+grep -q "create partition 2: start=" "$WORKDIR/clone-dry.txt"
+grep -q "label=\"root\"" "$WORKDIR/clone-dry.txt"
+sudo ./exec/runner --device "$LOOP2" --source-device "$LOOP" --clone-table --commit \
+    > "$WORKDIR/clone.txt"
+grep -q "COMMIT OK" "$WORKDIR/clone.txt"
+sudo udevadm settle
+test "$(lsblk -nr -o PARTN "$LOOP2" | awk 'NF { print $1 }')" = "2"
+
+truncate -s 64M "$WORKDIR/small.img"
+LOOP3="$(sudo losetup --show -Pf "$WORKDIR/small.img")"
+sudo ./exec/runner --device "$LOOP3" --source-device "$LOOP" --clone-table --scale --commit \
+    > "$WORKDIR/clone-scaled.txt"
+grep -q "COMMIT OK" "$WORKDIR/clone-scaled.txt"
+sudo udevadm settle
+test "$(lsblk -nr -o PARTN "$LOOP3" | awk 'NF { print $1 }')" = "2"
 
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
 if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
