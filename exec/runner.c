@@ -338,7 +338,7 @@ static int run_restore(int fd, const char *device, uint64_t size_bytes, const ch
     return 0;
 }
 
-static int run_tool(char *const argv[], const char *progress_label) {
+static int run_tool(char *const argv[], const char *progress_label, int *exit_code_out) {
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
@@ -373,10 +373,11 @@ static int run_tool(char *const argv[], const char *progress_label) {
         progress_end();
     }
 
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-        return 0;
+    int code = WIFEXITED(status) ? (int)WEXITSTATUS(status) : -1;
+    if (exit_code_out) {
+        *exit_code_out = code;
     }
-    return -1;
+    return code == 0 ? 0 : -1;
 }
 
 static int wait_for_device_node(const char *path, int attempts) {
@@ -425,7 +426,7 @@ static int run_mkfs_phase(const PartitionPlan *plan) {
 
         printf("Drift by AArpotech 1: FORMAT: running %s on %s\n", tool, part_device);
         fflush(stdout);
-        if (run_tool(argv, progress_label) == 0) {
+        if (run_tool(argv, progress_label, NULL) == 0) {
             if (p->label[0]) {
                 printf("Drift by AArpotech 1: FORMAT OK: %s filesystem on %s (label %s)\n",
                        p->fs_type, part_device, p->label);
@@ -441,6 +442,95 @@ static int run_mkfs_phase(const PartitionPlan *plan) {
         }
     }
     return failures ? -1 : 0;
+}
+
+static const char *fsck_result_note(int code) {
+    if (code == 0) {
+        return "no errors found";
+    }
+    if (code & 0x4) {
+        return "errors left uncorrected";
+    }
+    if (code & 0x8) {
+        return "operational error";
+    }
+    if (code & 0x10) {
+        return "usage error";
+    }
+    if (code & 0x20) {
+        return "canceled by the operator";
+    }
+    if (code & 0x2) {
+        return "errors corrected; reboot recommended";
+    }
+    if (code & 0x1) {
+        return "errors corrected";
+    }
+    return "unknown result";
+}
+
+/* Forced check with fsck.<fstype>, and a repair pass only on explicit request. */
+static int run_fsck_phase(const PartitionPlan *plan, uint32_t number, bool repair) {
+    const PlanPartition *target = NULL;
+    for (size_t i = 0; i < plan->partition_count; i++) {
+        if (plan->partitions[i].number == number) {
+            target = &plan->partitions[i];
+            break;
+        }
+    }
+    if (!target) {
+        fprintf(stderr, "Drift by AArpotech 1: partition %u is not in the plan\n", number);
+        return 1;
+    }
+    if (!target->fs_type[0]) {
+        fprintf(stderr,
+                "Drift by AArpotech 1: partition %u has no filesystem type in the plan\n", number);
+        return 1;
+    }
+
+    char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+    plan_partition_device(plan, number, part_device, sizeof(part_device));
+    char tool[PARTMGR_FS_TYPE_MAX + 16];
+    snprintf(tool, sizeof(tool), "fsck.%s", target->fs_type);
+
+    if (wait_for_device_node(part_device, 30) != 0) {
+        fprintf(stderr, "Drift by AArpotech 1: FSCK FAILED: %s did not appear\n", part_device);
+        return 1;
+    }
+
+    printf("Drift by AArpotech 1: FSCK: running %s -f on %s\n", tool, part_device);
+    fflush(stdout);
+    char *check_argv[4] = {tool, "-f", part_device, NULL};
+    int check_code = -1;
+    if (run_tool(check_argv, "Checking filesystem", &check_code) == 0) {
+        printf("Drift by AArpotech 1: FSCK OK: %s on %s is clean\n", target->fs_type, part_device);
+        return 0;
+    }
+
+    if (!repair) {
+        fprintf(stderr,
+                "Drift by AArpotech 1: FSCK: %s on %s found problems (%s); "
+                "refusing to repair without --fsck-repair\n",
+                target->fs_type, part_device, fsck_result_note(check_code));
+        return 1;
+    }
+
+    printf("Drift by AArpotech 1: FSCK: repairing with %s -fy on %s\n", tool, part_device);
+    fflush(stdout);
+    char y_option[] = "-y";
+    char *repair_argv[5] = {tool, "-f", y_option, part_device, NULL};
+    int repair_code = -1;
+    bool repaired = run_tool(repair_argv, "Repairing filesystem", &repair_code) == 0 ||
+                    (repair_code >= 0 && (repair_code & 0x1) && !(repair_code & 0x4) &&
+                     !(repair_code & 0x8) && !(repair_code & 0x10));
+    if (repaired) {
+        printf("Drift by AArpotech 1: FSCK OK: %s on %s repaired (%s)\n",
+               target->fs_type, part_device, fsck_result_note(repair_code));
+        return 0;
+    }
+    fprintf(stderr, "Drift by AArpotech 1: FSCK FAILED: %s on %s could not be repaired (%s)\n",
+            target->fs_type, part_device, fsck_result_note(repair_code));
+    return 1;
 }
 
 static int run_sfdisk(const char *device, const char *script_path) {
@@ -1113,6 +1203,9 @@ int main(int argc, char **argv) {
     bool analyze = false;
     bool boot_clean = false;
     bool mkfs = false;
+    bool fsck_mode = false;
+    bool fsck_repair = false;
+    int fsck_partition = 0;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1134,6 +1227,11 @@ int main(int argc, char **argv) {
             boot_clean = true;
         } else if (strcmp(argv[i], "--mkfs") == 0) {
             mkfs = true;
+        } else if (strcmp(argv[i], "--fsck") == 0 && i + 1 < argc) {
+            fsck_mode = true;
+            fsck_partition = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--fsck-repair") == 0) {
+            fsck_repair = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -1147,16 +1245,17 @@ int main(int argc, char **argv) {
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
                 "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--mkfs] [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --plan plan.json --fsck NUM [--fsck-repair] --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
-    if (boot_clean && (restore || inspect || analyze || mkfs || plan_path)) {
-        fprintf(stderr, "--boot-clean cannot be combined with --restore, --inspect, --analyze, --mkfs, or --plan\n");
+    if (boot_clean && (restore || inspect || analyze || mkfs || fsck_mode || plan_path)) {
+        fprintf(stderr, "--boot-clean cannot be combined with --restore, --inspect, --analyze, --mkfs, --fsck, or --plan\n");
         return 2;
     }
 
@@ -1164,6 +1263,25 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Refusing boot-clean in dry-run: wiping the boot code requires --commit\n");
         return 1;
+    }
+
+    if (fsck_mode) {
+        if (fsck_partition < 1) {
+            fprintf(stderr, "--fsck needs a partition number of at least 1\n");
+            return 2;
+        }
+        if (!commit) {
+            fprintf(stderr, "Refusing fsck in dry-run: checking and repairing require --commit\n");
+            return 1;
+        }
+        if (fsck_repair && (restore || inspect || analyze || boot_clean || mkfs)) {
+            fprintf(stderr, "--fsck-repair cannot be combined with --restore, --inspect, --analyze, --boot-clean, or --mkfs\n");
+            return 2;
+        }
+        if (restore || inspect || analyze || boot_clean || mkfs) {
+            fprintf(stderr, "--fsck cannot be combined with --restore, --inspect, --analyze, --boot-clean, or --mkfs\n");
+            return 2;
+        }
     }
 
     if (mkfs && (!commit || restore || !plan_path)) {
@@ -1250,6 +1368,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Refusing plan: %s\n", plan_error);
         close(fd);
         return 1;
+    }
+
+    if (fsck_mode) {
+        int rc = run_fsck_phase(&plan, (uint32_t)fsck_partition, fsck_repair);
+        close(fd);
+        return rc;
     }
     char *sfdisk_script = plan_to_sfdisk_script(&plan, plan_error, sizeof(plan_error));
     if (!sfdisk_script) {

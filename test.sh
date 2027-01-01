@@ -57,6 +57,16 @@ PART_FSTYPE="$(lsblk -nr -o FSTYPE "${LOOP}p2")"
 test "$PART_FSTYPE" = "ext4"
 test "$(sudo dumpe2fs -h "${LOOP}p2" 2>/dev/null | awk -F'= ' '/volume name/ { print $2 }')" = "root"
 
+# Filesystem check: refuses in dry-run, reports a clean forced check with --commit.
+if sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" --fsck 2; then
+    echo "ERROR: fsck ran during dry-run" >&2
+    exit 1
+fi
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" --fsck 2 --commit \
+    > "$WORKDIR/fsck.txt"
+grep -q "FSCK OK" "$WORKDIR/fsck.txt"
+grep -q "is clean" "$WORKDIR/fsck.txt"
+
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
 if sudo ./exec/runner --device "$LOOP" --boot-clean --backup-dir "$WORKDIR/backup"; then
     echo "ERROR: boot-clean ran without --commit" >&2
