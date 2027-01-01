@@ -775,6 +775,171 @@ static void print_changes(const DevicePartition *current,
     }
 }
 
+/* Read-only whole-device scan: map sectors that cannot be read. */
+
+typedef struct {
+    uint64_t start_lba;
+    uint64_t end_lba;
+} BadRegion;
+
+#define ANALYZE_MAX_REGIONS 1024
+
+typedef struct {
+    BadRegion regions[ANALYZE_MAX_REGIONS];
+    size_t region_count;
+    bool regions_truncated;
+    uint64_t bad_sectors;
+} AnalyzeReport;
+
+static void record_bad_sector(AnalyzeReport *report, uint64_t lba) {
+    report->bad_sectors++;
+    if (report->region_count > 0) {
+        BadRegion *last = &report->regions[report->region_count - 1];
+        if (lba == last->end_lba + 1) {
+            last->end_lba = lba;
+            return;
+        }
+    }
+    if (report->region_count >= ANALYZE_MAX_REGIONS) {
+        report->regions_truncated = true;
+        return;
+    }
+    BadRegion *r = &report->regions[report->region_count++];
+    r->start_lba = lba;
+    r->end_lba = lba;
+}
+
+/* Pinpoints which sectors of a failed chunk are unreadable. */
+static int analyze_chunk_sectorwise(int fd,
+                                    uint32_t sector_size,
+                                    uint64_t chunk_start,
+                                    uint64_t chunk_lbas,
+                                    unsigned char *probe,
+                                    AnalyzeReport *report) {
+    for (uint64_t i = 0; i < chunk_lbas; i++) {
+        uint64_t lba = chunk_start + i;
+        ssize_t n = pread(fd, probe, sector_size, (off_t)(lba * sector_size));
+        if (n == (ssize_t)sector_size) {
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            i--; /* Retry this sector. */
+            continue;
+        }
+        record_bad_sector(report, lba);
+    }
+    return 0;
+}
+
+static int run_analyze(const char *device) {
+    int fd = open(device, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "Cannot open %s for analysis: %s\n", device, strerror(errno));
+        return 1;
+    }
+
+    uint64_t size_bytes = 0;
+    int sector_size = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 ||
+        ioctl(fd, BLKSSZGET, &sector_size) < 0 || sector_size <= 0) {
+        fprintf(stderr, "Invalid block device size or sector size on %s\n", device);
+        close(fd);
+        return 1;
+    }
+    if (size_bytes == 0) {
+        fprintf(stderr, "%s reports zero size\n", device);
+        close(fd);
+        return 1;
+    }
+
+    uint64_t total_lbas = size_bytes / (uint32_t)sector_size;
+    size_t chunk_bytes = 1024 * 1024;
+    if ((size_t)sector_size > chunk_bytes) {
+        chunk_bytes = (size_t)sector_size;
+    }
+    unsigned char *buf = malloc(chunk_bytes);
+    unsigned char *probe = malloc((size_t)sector_size);
+    if (!buf || !probe) {
+        fprintf(stderr, "Out of memory analyzing %s\n", device);
+        free(buf);
+        free(probe);
+        close(fd);
+        return 1;
+    }
+
+    AnalyzeReport report;
+    memset(&report, 0, sizeof(report));
+    uint64_t scanned = 0;
+    for (uint64_t lba = 0; lba < total_lbas;) {
+        uint64_t chunk_lbas = chunk_bytes / (uint32_t)sector_size;
+        if (lba + chunk_lbas > total_lbas) {
+            chunk_lbas = total_lbas - lba;
+        }
+        size_t chunk_len = (size_t)(chunk_lbas * (uint32_t)sector_size);
+
+        bool ok = true;
+        size_t done = 0;
+        while (ok && done < chunk_len) {
+            ssize_t n = pread(fd, buf + done, chunk_len - done,
+                              (off_t)((lba * sector_size) + (off_t)done));
+            if (n > 0) {
+                done += (size_t)n;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            ok = false;
+        }
+
+        if (!ok) {
+            analyze_chunk_sectorwise(fd, (uint32_t)sector_size, lba, chunk_lbas, probe, &report);
+        }
+        lba += chunk_lbas;
+        scanned += chunk_len;
+        progress_bar("Analyzing", scanned, size_bytes);
+    }
+    progress_end();
+
+    char total_size[32], healthy_size[32], suspect_size[32];
+    format_size(size_bytes, total_size, sizeof(total_size));
+    uint64_t bad_bytes = report.bad_sectors * (uint32_t)sector_size;
+    format_size(size_bytes - bad_bytes, healthy_size, sizeof(healthy_size));
+    format_size(bad_bytes, suspect_size, sizeof(suspect_size));
+
+    printf("Drift by AArpotech 1: ANALYZE %s\n", device);
+    printf("size: %s (%llu bytes)\n", total_size, (unsigned long long)size_bytes);
+    printf("sector size: %d bytes\n", sector_size);
+    printf("sectors scanned: %llu of %llu\n", (unsigned long long)total_lbas,
+           (unsigned long long)total_lbas);
+    printf("unreadable regions: %llu sector(s) in %zu region(s)%s\n",
+           (unsigned long long)report.bad_sectors, report.region_count,
+           report.regions_truncated ? " (range list truncated)" : "");
+    for (size_t i = 0; i < report.region_count; i++) {
+        const BadRegion *r = &report.regions[i];
+        printf("  lba %llu..%llu (offset %llu..%llu): %llu sector(s)\n",
+               (unsigned long long)r->start_lba, (unsigned long long)r->end_lba,
+               (unsigned long long)(r->start_lba * (uint32_t)sector_size),
+               (unsigned long long)((r->end_lba + 1) * (uint32_t)sector_size - 1),
+               (unsigned long long)(r->end_lba - r->start_lba + 1));
+    }
+    printf("healthy: %s (%.1f%%)\n", healthy_size,
+           size_bytes ? 100.0 * (double)(size_bytes - bad_bytes) / (double)size_bytes : 0.0);
+    printf("suspect: %s (%.1f%%)\n", suspect_size,
+           size_bytes ? 100.0 * (double)bad_bytes / (double)size_bytes : 0.0);
+    if (report.bad_sectors == 0) {
+        printf("verdict: every sector was readable\n");
+    } else {
+        printf("verdict: %llu sector(s) could not be read; data in those ranges may be corrupt\n",
+               (unsigned long long)report.bad_sectors);
+    }
+
+    free(buf);
+    free(probe);
+    close(fd);
+    return report.bad_sectors == 0 ? 0 : 1;
+}
+
 static int run_inspect(const char *device) {
     int fd = open(device, O_RDONLY);
     if (fd < 0) {
@@ -820,6 +985,7 @@ int main(int argc, char **argv) {
     bool commit = false;
     bool restore = false;
     bool inspect = false;
+    bool analyze = false;
     bool mkfs = false;
     bool allow_real_disk = false;
 
@@ -836,6 +1002,8 @@ int main(int argc, char **argv) {
             restore = true;
         } else if (strcmp(argv[i], "--inspect") == 0) {
             inspect = true;
+        } else if (strcmp(argv[i], "--analyze") == 0) {
+            analyze = true;
         } else if (strcmp(argv[i], "--mkfs") == 0) {
             mkfs = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
@@ -852,8 +1020,9 @@ int main(int argc, char **argv) {
                 "Usage:\n"
                 "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--mkfs] [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
-                "  %s --device /dev/loopN --inspect\n",
-                argv[0], argv[0], argv[0]);
+                "  %s --device /dev/loopN --inspect\n"
+                "  %s --device /dev/loopN --analyze\n",
+                argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -869,11 +1038,19 @@ int main(int argc, char **argv) {
     }
 
     if (inspect) {
-        if (commit || restore || plan_path) {
-            fprintf(stderr, "--inspect cannot be combined with --commit, --restore, or --plan\n");
+        if (commit || restore || analyze || mkfs || plan_path) {
+            fprintf(stderr, "--inspect cannot be combined with --commit, --restore, --analyze, --mkfs, or --plan\n");
             return 2;
         }
         return run_inspect(device);
+    }
+
+    if (analyze) {
+        if (commit || restore || mkfs || plan_path) {
+            fprintf(stderr, "--analyze cannot be combined with --commit, --restore, --mkfs, or --plan\n");
+            return 2;
+        }
+        return run_analyze(device);
     }
 
     if (commit || restore) {

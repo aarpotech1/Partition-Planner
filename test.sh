@@ -23,6 +23,10 @@ LOOP="$(sudo losetup --show -Pf "$IMG")"
 sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-before.txt"
 grep -q "partitions: 0" "$WORKDIR/inspect-before.txt"
 
+sudo ./exec/runner --device "$LOOP" --analyze > "$WORKDIR/analyze-before.txt"
+grep -q "unreadable regions: 0 sector(s)" "$WORKDIR/analyze-before.txt"
+grep -q "every sector was readable" "$WORKDIR/analyze-before.txt"
+
 python3 core/planner.py \
     --device "$LOOP" \
     --size-mib 256 \
