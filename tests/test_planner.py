@@ -60,7 +60,7 @@ class DiskPlanTests(unittest.TestCase):
 
         script = self.plan.to_sfdisk_script()
         self.assertIn("/dev/loop0p2 : start=", script)
-        self.assertIn(chr(92) + '"data"' + chr(92) + '"', script)
+        self.assertIn(chr(92) + '"data' + chr(92) + '"', script)
         self.assertNotIn("/dev/loop0p1 :", script)
 
 

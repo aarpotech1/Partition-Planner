@@ -6,6 +6,7 @@
 #include "usage.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -32,6 +33,8 @@
 #define BOOT_CODE_BYTES 440
 #define BOOT_BACKUP_FILE "mbr-boot-sector.bin"
 #define BOOT_MANIFEST_FILE "boot-clean.sha256"
+
+static int pread_exact(int fd, unsigned char *buf, size_t len, off_t offset);
 
 static int sha256_buffer(const unsigned char *buf, size_t len, char out_hex[SHA256_HEX_LEN + 1]) {
     unsigned char digest[EVP_MAX_MD_SIZE];
