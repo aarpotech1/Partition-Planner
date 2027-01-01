@@ -6,10 +6,10 @@ LDLIBS += -lcrypto
 
 all: exec/runner
 
-exec/runner: exec/runner.c
-	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
+exec/runner: exec/runner.c exec/plan.c exec/plan.h
+	$(CC) $(CFLAGS) -o $@ exec/runner.c exec/plan.c $(LDLIBS)
 
-test: exec/runner
+test:
 	bash test.sh
 
 clean:

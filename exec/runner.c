@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "plan.h"
+
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -280,7 +282,8 @@ static int run_restore(int fd, const char *device, uint64_t size_bytes, const ch
 
     close(fd);
     reload_partitions(device);
-    printf("RESTORE OK: verified SHA-256 digests and restored %s from %s\n", device, backup_dir);
+    printf("Drift by AArpotech 1: RESTORE OK: verified SHA-256 digests and restored %s from %s\n",
+           device, backup_dir);
     return 0;
 }
 
@@ -321,9 +324,33 @@ static bool is_loop_device(const char *path) {
     return strncmp(path, "/dev/loop", 9) == 0;
 }
 
+static int write_temporary_script(const char *script, char path[64]) {
+    strcpy(path, "/tmp/partmgr-plan-XXXXXX");
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        perror("mkstemp plan script");
+        return -1;
+    }
+    size_t length = strlen(script);
+    int rc = write_exact_at(fd, 0, (const unsigned char *)script, length);
+    if (rc == 0 && fsync(fd) < 0) {
+        perror("fsync plan script");
+        rc = -1;
+    }
+    if (close(fd) < 0 && rc == 0) {
+        perror("close plan script");
+        rc = -1;
+    }
+    if (rc != 0) {
+        unlink(path);
+        return -1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *device = NULL;
-    const char *script = NULL;
+    const char *plan_path = NULL;
     const char *backup_dir = "/tmp/partmgr-backup";
     bool commit = false;
     bool restore = false;
@@ -332,8 +359,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
             device = argv[++i];
-        } else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
-            script = argv[++i];
+        } else if (strcmp(argv[i], "--plan") == 0 && i + 1 < argc) {
+            plan_path = argv[++i];
         } else if (strcmp(argv[i], "--backup-dir") == 0 && i + 1 < argc) {
             backup_dir = argv[++i];
         } else if (strcmp(argv[i], "--commit") == 0) {
@@ -348,10 +375,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) || (!restore && !script)) {
+    if (!device || (commit && restore) || (!restore && !plan_path)) {
         fprintf(stderr,
+                "Drift by AArpotech 1\n"
                 "Usage:\n"
-                "  %s --device /dev/loopN --script plan.sfdisk [--backup-dir DIR] [--commit] [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n",
                 argv[0], argv[0]);
         return 2;
@@ -362,6 +390,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    PartitionPlan plan;
+    char plan_error[256] = {0};
+    if (!restore && plan_load_json(plan_path, &plan, plan_error, sizeof(plan_error)) != 0) {
+        fprintf(stderr, "%s\n", plan_error[0] ? plan_error : "Could not read transaction plan");
+        return 1;
+    }
+
     int fd = open(device, O_RDWR | O_EXCL);
     if (fd < 0) {
         fprintf(stderr, "Exclusive open failed on %s: %s\n", device, strerror(errno));
@@ -369,8 +404,11 @@ int main(int argc, char **argv) {
     }
 
     uint64_t size_bytes = 0;
-    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 || size_bytes < (uint64_t)(2 * REGION_BYTES)) {
-        fprintf(stderr, "Invalid block device size on %s\n", device);
+    int sector_size = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 ||
+        ioctl(fd, BLKSSZGET, &sector_size) < 0 ||
+        size_bytes < (uint64_t)(2 * REGION_BYTES) || sector_size <= 0) {
+        fprintf(stderr, "Invalid block device size or sector size on %s\n", device);
         close(fd);
         return 1;
     }
@@ -383,15 +421,31 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (plan_validate(&plan, device, size_bytes, (uint32_t)sector_size,
+                      plan_error, sizeof(plan_error)) != 0) {
+        fprintf(stderr, "Refusing plan: %s\n", plan_error);
+        close(fd);
+        return 1;
+    }
+    char *sfdisk_script = plan_to_sfdisk_script(&plan, plan_error, sizeof(plan_error));
+    if (!sfdisk_script) {
+        fprintf(stderr, "Could not prepare plan: %s\n", plan_error);
+        close(fd);
+        return 1;
+    }
+
     if (!commit) {
-        printf("DRY-RUN OK: %s (%llu bytes) locked exclusively; no writes performed.\n",
-               device, (unsigned long long)size_bytes);
+        printf("Drift by AArpotech 1: DRY-RUN OK: %s; %zu staged operations validated; no writes performed.\n",
+               device, plan.operation_count);
+        fputs(sfdisk_script, stdout);
+        free(sfdisk_script);
         close(fd);
         return 0;
     }
 
     if (mkdir(backup_dir, 0700) < 0 && errno != EEXIST) {
         perror(backup_dir);
+        free(sfdisk_script);
         close(fd);
         return 1;
     }
@@ -405,19 +459,31 @@ int main(int argc, char **argv) {
     if (backup_region(fd, 0, REGION_BYTES, head_path, head_hex) != 0 ||
         backup_region(fd, (off_t)(size_bytes - REGION_BYTES), REGION_BYTES, tail_path, tail_hex) != 0 ||
         write_manifest(manifest_path, size_bytes, head_hex, tail_hex) != 0) {
+        free(sfdisk_script);
         close(fd);
         return 1;
     }
 
-    /* Release O_EXCL fd before spawning sfdisk so sfdisk can open the device. */
+    /* Release O_EXCL fd after the verified backup, so sfdisk can open the device. */
     close(fd);
 
-    if (run_sfdisk(device, script) != 0) {
+    char script_path[64];
+    if (write_temporary_script(sfdisk_script, script_path) != 0) {
+        fprintf(stderr, "Verified backups remain in %s\n", backup_dir);
+        free(sfdisk_script);
+        return 1;
+    }
+    free(sfdisk_script);
+
+    int sfdisk_rc = run_sfdisk(device, script_path);
+    unlink(script_path);
+    if (sfdisk_rc != 0) {
         fprintf(stderr, "sfdisk failed; verified backups remain in %s\n", backup_dir);
         return 1;
     }
 
     reload_partitions(device);
-    printf("COMMIT OK: %s updated; verified backups saved in %s\n", device, backup_dir);
+    printf("Drift by AArpotech 1: COMMIT OK: %s updated; verified backups saved in %s\n",
+           device, backup_dir);
     return 0;
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c -lcrypto
+gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c -lcrypto
+python3 -m unittest discover -s tests -v
 
 WORKDIR="$(mktemp -d)"
 IMG="$WORKDIR/disk.img"
@@ -11,6 +12,7 @@ cleanup() {
     if [[ -n "$LOOP" ]]; then
         sudo losetup -d "$LOOP" || true
     fi
+    sudo rm -rf "$WORKDIR/backup" 2>/dev/null || true
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -23,15 +25,26 @@ python3 core/planner.py \
     --size-mib 256 \
     --add 1:64:boot:ext4 \
     --add 2:128:root:ext4 \
+    --resize 2:96 \
+    --delete 1 \
     --out "$WORKDIR/plan.json"
 
-python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sfdisk_script"], end="")' \
-    "$WORKDIR/plan.json" > "$WORKDIR/plan.sfdisk"
+BEFORE="$(sha256sum "$IMG" | cut -d ' ' -f 1)"
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+    --backup-dir "$WORKDIR/backup"
+AFTER="$(sha256sum "$IMG" | cut -d ' ' -f 1)"
+test "$BEFORE" = "$AFTER"
+test ! -e "$WORKDIR/backup"
 
-sudo ./exec/runner --device "$LOOP" --script "$WORKDIR/plan.sfdisk"
-sudo ./exec/runner --device "$LOOP" --script "$WORKDIR/plan.sfdisk" \
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
     --backup-dir "$WORKDIR/backup" --commit
-sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore
+test -s "$WORKDIR/backup/gpt-backup.sha256"
 
 sudo udevadm settle
-lsblk -o NAME,SIZE,PARTLABEL,FSTYPE "$LOOP"
+PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
+test "$PART_NUMBERS" = "2"
+
+sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore
+sudo udevadm settle
+PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
+test -z "$PART_NUMBERS"
