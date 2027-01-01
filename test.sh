@@ -20,6 +20,9 @@ trap cleanup EXIT
 truncate -s 256M "$IMG"
 LOOP="$(sudo losetup --show -Pf "$IMG")"
 
+sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-before.txt"
+grep -q "partitions: 0" "$WORKDIR/inspect-before.txt"
+
 python3 core/planner.py \
     --device "$LOOP" \
     --size-mib 256 \
@@ -31,10 +34,13 @@ python3 core/planner.py \
 
 BEFORE="$(sha256sum "$IMG" | cut -d ' ' -f 1)"
 sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
-    --backup-dir "$WORKDIR/backup"
+    --backup-dir "$WORKDIR/backup" > "$WORKDIR/dryrun.txt"
 AFTER="$(sha256sum "$IMG" | cut -d ' ' -f 1)"
 test "$BEFORE" = "$AFTER"
 test ! -e "$WORKDIR/backup"
+grep -q "Current layout of $LOOP" "$WORKDIR/dryrun.txt"
+grep -q "+ create partition 2: start=" "$WORKDIR/dryrun.txt"
+grep -q "Staged result (1 partition(s))" "$WORKDIR/dryrun.txt"
 
 sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
     --backup-dir "$WORKDIR/backup" --commit
@@ -43,6 +49,11 @@ test -s "$WORKDIR/backup/gpt-backup.sha256"
 sudo udevadm settle
 PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
 test "$PART_NUMBERS" = "2"
+
+sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-after.txt"
+grep -q "size: 256 MiB" "$WORKDIR/inspect-after.txt"
+grep -q "partitions: 1" "$WORKDIR/inspect-after.txt"
+grep -q 'label="root"' "$WORKDIR/inspect-after.txt"
 
 sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore
 sudo udevadm settle

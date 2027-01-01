@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <linux/fs.h>
 #include <openssl/evp.h>
 #include <stdbool.h>
@@ -348,12 +349,307 @@ static int write_temporary_script(const char *script, char path[64]) {
     return 0;
 }
 
+/* Read-only inspection: parse the on-disk GPT into a current layout snapshot. */
+
+typedef struct {
+    uint32_t number;
+    uint64_t start_lba;
+    uint64_t end_lba;
+    char label[128];
+} DevicePartition;
+
+static uint64_t le64_at(const unsigned char *p) {
+    return (uint64_t)p[0] | ((uint64_t)p[1] << 8) | ((uint64_t)p[2] << 16) |
+           ((uint64_t)p[3] << 24) | ((uint64_t)p[4] << 32) | ((uint64_t)p[5] << 40) |
+           ((uint64_t)p[6] << 48) | ((uint64_t)p[7] << 56);
+}
+
+static uint32_t le32_at(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static int pread_exact(int fd, unsigned char *buf, size_t len, off_t offset) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, buf + done, len - done, offset + (off_t)done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static void utf16le_to_utf8(const unsigned char *src, size_t src_len, char *dst, size_t dst_size) {
+    size_t written = 0;
+    size_t i = 0;
+    if (dst_size == 0) {
+        return;
+    }
+    while (i + 1 < src_len) {
+        uint32_t cp = (uint32_t)src[i] | ((uint32_t)src[i + 1] << 8);
+        i += 2;
+        if (cp == 0) {
+            break;
+        }
+        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < src_len) {
+            uint32_t low = (uint32_t)src[i] | ((uint32_t)src[i + 1] << 8);
+            if (low >= 0xdc00 && low <= 0xdfff) {
+                cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                i += 2;
+            } else {
+                continue; /* Skip a lone high surrogate. */
+            }
+        } else if (cp >= 0xd800 && cp <= 0xdfff) {
+            continue; /* Skip a lone low surrogate. */
+        }
+        unsigned char encoded[4];
+        size_t encoded_len;
+        if (cp <= 0x7f) {
+            encoded[0] = (unsigned char)cp;
+            encoded_len = 1;
+        } else if (cp <= 0x7ff) {
+            encoded[0] = (unsigned char)(0xc0 | (cp >> 6));
+            encoded[1] = (unsigned char)(0x80 | (cp & 0x3f));
+            encoded_len = 2;
+        } else if (cp <= 0xffff) {
+            encoded[0] = (unsigned char)(0xe0 | (cp >> 12));
+            encoded[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3f));
+            encoded[2] = (unsigned char)(0x80 | (cp & 0x3f));
+            encoded_len = 3;
+        } else {
+            encoded[0] = (unsigned char)(0xf0 | (cp >> 18));
+            encoded[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3f));
+            encoded[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3f));
+            encoded[3] = (unsigned char)(0x80 | (cp & 0x3f));
+            encoded_len = 4;
+        }
+        if (written + encoded_len + 1 > dst_size) {
+            break; /* Truncate the label rather than overrun the buffer. */
+        }
+        memcpy(dst + written, encoded, encoded_len);
+        written += encoded_len;
+    }
+    dst[written] = '\0';
+}
+
+static int read_gpt_layout(int fd,
+                           uint64_t size_bytes,
+                           uint32_t sector_size,
+                           DevicePartition *out,
+                           size_t max,
+                           size_t *count,
+                           char *error,
+                           size_t error_size) {
+    *count = 0;
+    if (sector_size < 512) {
+        snprintf(error, error_size, "implausible sector size %u", sector_size);
+        return -1;
+    }
+    unsigned char header[512];
+    if (pread_exact(fd, header, sizeof(header), (off_t)sector_size) != 0) {
+        snprintf(error, error_size, "could not read GPT header: %s", strerror(errno));
+        return -1;
+    }
+    if (memcmp(header, "EFI PART", 8) != 0) {
+        return 0; /* No GPT on disk: an empty layout. */
+    }
+    uint64_t entry_lba = le64_at(header + 72);
+    uint32_t num_entries = le32_at(header + 80);
+    uint32_t entry_size = le32_at(header + 84);
+    if (num_entries == 0 || entry_size < 128 || entry_size > 1024 ||
+        entry_lba == 0 || entry_lba > UINT64_MAX / sector_size) {
+        snprintf(error, error_size, "GPT header has a malformed partition entry table");
+        return -1;
+    }
+    if (num_entries > PARTMGR_MAX_PARTITIONS) {
+        num_entries = PARTMGR_MAX_PARTITIONS;
+    }
+    size_t table_bytes = (size_t)num_entries * entry_size;
+    uint64_t table_offset = entry_lba * sector_size;
+    if (table_offset > size_bytes || table_bytes > size_bytes - table_offset) {
+        snprintf(error, error_size, "GPT partition entry table lies outside the device");
+        return -1;
+    }
+    unsigned char *table = malloc(table_bytes);
+    if (!table) {
+        snprintf(error, error_size, "out of memory reading the GPT entry table");
+        return -1;
+    }
+    if (pread_exact(fd, table, table_bytes, (off_t)table_offset) != 0) {
+        snprintf(error, error_size, "could not read GPT entries: %s", strerror(errno));
+        free(table);
+        return -1;
+    }
+    static const unsigned char zero_guid[16] = {0};
+    for (uint32_t i = 0; i < num_entries && *count < max; i++) {
+        const unsigned char *entry = table + (size_t)i * entry_size;
+        if (memcmp(entry, zero_guid, sizeof(zero_guid)) == 0) {
+            continue;
+        }
+        uint64_t first = le64_at(entry + 32);
+        uint64_t last = le64_at(entry + 40);
+        if (first > last) {
+            continue;
+        }
+        DevicePartition *p = &out[(*count)++];
+        p->number = i + 1;
+        p->start_lba = first;
+        p->end_lba = last;
+        utf16le_to_utf8(entry + 56, 72, p->label, sizeof(p->label));
+    }
+    free(table);
+    return 0;
+}
+
+static void format_size(uint64_t bytes, char *out, size_t out_size) {
+    const uint64_t gib = UINT64_C(1024) * 1024 * 1024;
+    const uint64_t mib = UINT64_C(1024) * 1024;
+    if (bytes >= gib && bytes % gib == 0) {
+        snprintf(out, out_size, "%llu GiB", (unsigned long long)(bytes / gib));
+    } else if (bytes >= mib && bytes % mib == 0) {
+        snprintf(out, out_size, "%llu MiB", (unsigned long long)(bytes / mib));
+    } else {
+        snprintf(out, out_size, "%llu bytes", (unsigned long long)bytes);
+    }
+}
+
+static void print_partition_range(uint32_t number,
+                                  uint64_t start_lba,
+                                  uint64_t end_lba,
+                                  const char *label,
+                                  uint32_t sector_size) {
+    char size_text[32];
+    format_size((end_lba - start_lba + 1) * sector_size, size_text, sizeof(size_text));
+    if (label && label[0]) {
+        printf("  %u: start=%llu end=%llu size=%s label=\"%s\"\n", number,
+               (unsigned long long)start_lba, (unsigned long long)end_lba, size_text, label);
+    } else {
+        printf("  %u: start=%llu end=%llu size=%s\n", number,
+               (unsigned long long)start_lba, (unsigned long long)end_lba, size_text);
+    }
+}
+
+static void print_device_layout(const DevicePartition *parts, size_t count, uint32_t sector_size) {
+    if (count == 0) {
+        printf("  (none)\n");
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        print_partition_range(parts[i].number, parts[i].start_lba, parts[i].end_lba,
+                              parts[i].label, sector_size);
+    }
+}
+
+static int compare_plan_numbers(const void *left, const void *right) {
+    const PlanPartition *a = left;
+    const PlanPartition *b = right;
+    return (a->number > b->number) - (a->number < b->number);
+}
+
+static const DevicePartition *find_device_partition(const DevicePartition *parts,
+                                                    size_t count,
+                                                    uint32_t number) {
+    for (size_t i = 0; i < count; i++) {
+        if (parts[i].number == number) {
+            return &parts[i];
+        }
+    }
+    return NULL;
+}
+
+static bool plan_has_partition(const PlanPartition *parts, size_t count, uint32_t number) {
+    for (size_t i = 0; i < count; i++) {
+        if (parts[i].number == number) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void print_changes(const DevicePartition *current,
+                          size_t current_count,
+                          const PlanPartition *planned,
+                          size_t planned_count) {
+    bool any = false;
+    printf("Changes:\n");
+    for (size_t i = 0; i < planned_count; i++) {
+        const PlanPartition *p = &planned[i];
+        const DevicePartition *cur = find_device_partition(current, current_count, p->number);
+        if (!cur) {
+            any = true;
+            printf("  + create partition %u: start=%llu end=%llu\n", p->number,
+                   (unsigned long long)p->start_lba, (unsigned long long)p->end_lba);
+        } else if (cur->start_lba != p->start_lba || cur->end_lba != p->end_lba) {
+            any = true;
+            printf("  ~ resize partition %u: %llu..%llu -> %llu..%llu\n", p->number,
+                   (unsigned long long)cur->start_lba, (unsigned long long)cur->end_lba,
+                   (unsigned long long)p->start_lba, (unsigned long long)p->end_lba);
+        }
+    }
+    for (size_t i = 0; i < current_count; i++) {
+        if (!plan_has_partition(planned, planned_count, current[i].number)) {
+            any = true;
+            printf("  - delete partition %u: start=%llu end=%llu\n", current[i].number,
+                   (unsigned long long)current[i].start_lba,
+                   (unsigned long long)current[i].end_lba);
+        }
+    }
+    if (!any) {
+        printf("  (no differences: the staged result matches the current layout)\n");
+    }
+}
+
+static int run_inspect(const char *device) {
+    int fd = open(device, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "Cannot open %s for inspection: %s\n", device, strerror(errno));
+        return 1;
+    }
+
+    uint64_t size_bytes = 0;
+    int sector_size = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 || ioctl(fd, BLKSSZGET, &sector_size) < 0 ||
+        sector_size <= 0) {
+        fprintf(stderr, "Invalid block device size or sector size on %s\n", device);
+        close(fd);
+        return 1;
+    }
+
+    DevicePartition current[PARTMGR_MAX_PARTITIONS];
+    size_t current_count = 0;
+    char layout_error[256] = {0};
+    if (read_gpt_layout(fd, size_bytes, (uint32_t)sector_size, current, PARTMGR_MAX_PARTITIONS,
+                        &current_count, layout_error, sizeof(layout_error)) != 0) {
+        fprintf(stderr, "Could not inspect %s: %s\n", device, layout_error);
+        close(fd);
+        return 1;
+    }
+
+    char size_text[32];
+    format_size(size_bytes, size_text, sizeof(size_text));
+    printf("Drift by AArpotech 1: INSPECT %s\n", device);
+    printf("size: %s (%llu bytes)\n", size_text, (unsigned long long)size_bytes);
+    printf("sector size: %d bytes\n", sector_size);
+    printf("partitions: %zu%s\n", current_count,
+           current_count == 0 ? " (no GPT partition table found)" : "");
+    print_device_layout(current, current_count, (uint32_t)sector_size);
+    close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *device = NULL;
     const char *plan_path = NULL;
     const char *backup_dir = "/tmp/partmgr-backup";
     bool commit = false;
     bool restore = false;
+    bool inspect = false;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -367,6 +663,8 @@ int main(int argc, char **argv) {
             commit = true;
         } else if (strcmp(argv[i], "--restore") == 0) {
             restore = true;
+        } else if (strcmp(argv[i], "--inspect") == 0) {
+            inspect = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -375,19 +673,28 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) || (!restore && !plan_path)) {
+    if (!device || (commit && restore) || (!restore && !plan_path && !inspect)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
                 "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--allow-real-disk]\n"
-                "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n",
-                argv[0], argv[0]);
+                "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --inspect\n",
+                argv[0], argv[0], argv[0]);
         return 2;
     }
 
     if (!is_loop_device(device) && !allow_real_disk) {
         fprintf(stderr, "Refusing non-loop device %s without --allow-real-disk\n", device);
         return 1;
+    }
+
+    if (inspect) {
+        if (commit || restore || plan_path) {
+            fprintf(stderr, "--inspect cannot be combined with --commit, --restore, or --plan\n");
+            return 2;
+        }
+        return run_inspect(device);
     }
 
     PartitionPlan plan;
@@ -435,8 +742,32 @@ int main(int argc, char **argv) {
     }
 
     if (!commit) {
+        DevicePartition current[PARTMGR_MAX_PARTITIONS];
+        size_t current_count = 0;
+        char layout_error[256] = {0};
+        if (read_gpt_layout(fd, size_bytes, (uint32_t)sector_size, current, PARTMGR_MAX_PARTITIONS,
+                            &current_count, layout_error, sizeof(layout_error)) != 0) {
+            fprintf(stderr, "Could not read the current layout of %s: %s\n", device, layout_error);
+            free(sfdisk_script);
+            close(fd);
+            return 1;
+        }
+
+        PlanPartition sorted_parts[PARTMGR_MAX_PARTITIONS];
+        memcpy(sorted_parts, plan.partitions, plan.partition_count * sizeof(PlanPartition));
+        qsort(sorted_parts, plan.partition_count, sizeof(PlanPartition), compare_plan_numbers);
+
         printf("Drift by AArpotech 1: DRY-RUN OK: %s; %zu staged operations validated; no writes performed.\n",
                device, plan.operation_count);
+        printf("Current layout of %s:\n", device);
+        print_device_layout(current, current_count, (uint32_t)sector_size);
+        printf("Staged result (%zu partition(s)):\n", plan.partition_count);
+        for (size_t i = 0; i < plan.partition_count; i++) {
+            print_partition_range(sorted_parts[i].number, sorted_parts[i].start_lba,
+                                  sorted_parts[i].end_lba, sorted_parts[i].label,
+                                  (uint32_t)sector_size);
+        }
+        print_changes(current, current_count, sorted_parts, plan.partition_count);
         fputs(sfdisk_script, stdout);
         free(sfdisk_script);
         close(fd);
