@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "apps.h"
+#include "find.h"
 #include "plan.h"
 #include "progress.h"
 #include "usage.h"
@@ -1425,6 +1426,11 @@ int main(int argc, char **argv) {
     bool defrag_run = false;
     int defrag_partition = 0;
     bool app_uninstall = false;
+    bool find_files = false;
+    FindOptions find_options;
+    memset(&find_options, 0, sizeof(find_options));
+    find_options.newer_than_days = -1;
+    find_options.older_than_days = -1;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -1458,6 +1464,58 @@ int main(int argc, char **argv) {
             defrag_run = true;
         } else if (strcmp(argv[i], "--app-uninstall") == 0) {
             app_uninstall = true;
+        } else if (strcmp(argv[i], "--find-files") == 0) {
+            find_files = true;
+        } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
+            snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
+            find_options.have_root = true;
+        } else if (strcmp(argv[i], "--find-partition") == 0 && i + 1 < argc) {
+            find_options.partition_number = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+            snprintf(find_options.pattern, sizeof(find_options.pattern), "%s", argv[++i]);
+            find_options.have_pattern = true;
+        } else if (strcmp(argv[i], "--min-size") == 0 && i + 1 < argc) {
+            const char *value = argv[++i];
+            char *end = NULL;
+            find_options.min_size = strtoull(value, &end, 10);
+            if (!end || end == value ||
+                (*end != '\0' && end[1] != '\0') ||
+                (*end != '\0' && *end != 'K' && *end != 'k' && *end != 'M' && *end != 'm' &&
+                 *end != 'G' && *end != 'g')) {
+                fprintf(stderr, "Invalid size in --min-size: %s\n", value);
+                return 2;
+            }
+            if (*end == 'K' || *end == 'k') {
+                find_options.min_size *= 1024ULL;
+            } else if (*end == 'M' || *end == 'm') {
+                find_options.min_size *= 1024ULL * 1024;
+            } else if (*end == 'G' || *end == 'g') {
+                find_options.min_size *= 1024ULL * 1024 * 1024;
+            }
+            find_options.have_min_size = true;
+        } else if (strcmp(argv[i], "--max-size") == 0 && i + 1 < argc) {
+            const char *value = argv[++i];
+            char *end = NULL;
+            find_options.max_size = strtoull(value, &end, 10);
+            if (!end || end == value ||
+                (*end != '\0' && end[1] != '\0') ||
+                (*end != '\0' && *end != 'K' && *end != 'k' && *end != 'M' && *end != 'm' &&
+                 *end != 'G' && *end != 'g')) {
+                fprintf(stderr, "Invalid size in --max-size: %s\n", value);
+                return 2;
+            }
+            if (*end == 'K' || *end == 'k') {
+                find_options.max_size *= 1024ULL;
+            } else if (*end == 'M' || *end == 'm') {
+                find_options.max_size *= 1024ULL * 1024;
+            } else if (*end == 'G' || *end == 'g') {
+                find_options.max_size *= 1024ULL * 1024 * 1024;
+            }
+            find_options.have_max_size = true;
+        } else if (strcmp(argv[i], "--newer-than-days") == 0 && i + 1 < argc) {
+            find_options.newer_than_days = atol(argv[++i]);
+        } else if (strcmp(argv[i], "--older-than-days") == 0 && i + 1 < argc) {
+            find_options.older_than_days = atol(argv[++i]);
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -1477,8 +1535,10 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n"
-                "  %s --app-uninstall --commit\n",
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                "  %s --app-uninstall --commit\n"
+                "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n",
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
+                argv[0], argv[0]);
         return 2;
     }
 
@@ -1493,6 +1553,39 @@ int main(int argc, char **argv) {
             return 1;
         }
         return run_app_uninstall();
+    }
+
+    if (find_files) {
+        if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode || defrag_mode ||
+            app_uninstall || commit) {
+            fprintf(stderr, "--find-files is read-only and cannot be combined with other modes\n");
+            return 2;
+        }
+        if (find_options.have_root && find_options.partition_number != 0) {
+            fprintf(stderr, "Choose either --find-root or --find-partition, not both\n");
+            return 2;
+        }
+        if (!find_options.have_root && find_options.partition_number == 0) {
+            fprintf(stderr, "--find-files needs a search root: pass --find-root DIR, "
+                            "or --plan with --find-partition NUM\n");
+            return 2;
+        }
+        if (!find_options.have_pattern) {
+            fprintf(stderr, "--find-files needs a name filter: pass --name PATTERN "
+                            "(use --name '*' to match everything)\n");
+            return 2;
+        }
+        if (find_options.have_root) {
+            return run_find_files(&find_options, NULL);
+        }
+        if (find_options.partition_number < 1) {
+            fprintf(stderr, "--find-partition needs a partition number of at least 1\n");
+            return 2;
+        }
+        if (!plan_path || !device) {
+            fprintf(stderr, "--find-partition requires --plan and --device\n");
+            return 2;
+        }
     }
 
     if (boot_clean && (restore || inspect || analyze || mkfs || fsck_mode || plan_path)) {
@@ -1636,6 +1729,12 @@ int main(int argc, char **argv) {
 
     if (defrag_mode) {
         int rc = run_defrag_phase(&plan, (uint32_t)defrag_partition, defrag_run);
+        close(fd);
+        return rc;
+    }
+
+    if (find_files) {
+        int rc = run_find_files(&find_options, &plan);
         close(fd);
         return rc;
     }

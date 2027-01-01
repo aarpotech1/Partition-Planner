@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c exec/usage.c exec/apps.c -lcrypto
+gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c exec/usage.c exec/apps.c exec/find.c -lcrypto
 python3 -m unittest discover -s tests -v
 
 WORKDIR="$(mktemp -d)"
@@ -74,6 +74,23 @@ sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" --defrag 2 \
     > "$WORKDIR/defrag.txt"
 grep -q "fragmentation score before" "$WORKDIR/defrag.txt"
 grep -q "not defragmenting" "$WORKDIR/defrag.txt"
+sudo umount "${LOOP}p2"
+
+# File search: read-only, matches by substring with filters on a mounted filesystem.
+sudo mount "${LOOP}p2" "$WORKDIR/mnt"
+sudo sh -c "echo hello > '$WORKDIR/mnt/hello.txt'"
+sudo ./exec/runner --find-files --find-root "$WORKDIR/mnt" --name hello > "$WORKDIR/find.txt"
+grep -q "hello.txt" "$WORKDIR/find.txt"
+grep -q "inode=" "$WORKDIR/find.txt"
+sudo ./exec/runner --find-files --find-root "$WORKDIR/mnt" --name '*.nomatch' \
+    > "$WORKDIR/find-none.txt"
+grep -q "0 match(es)" "$WORKDIR/find-none.txt"
+sudo ./exec/runner --find-files --find-root "$WORKDIR/mnt" --name '*' --min-size 1G \
+    > "$WORKDIR/find-big.txt"
+grep -q "0 match(es)" "$WORKDIR/find-big.txt"
+sudo ./exec/runner --find-files --find-root "$WORKDIR/mnt" --name hello --max-size 16 \
+    > "$WORKDIR/find-size.txt"
+grep -q "hello.txt" "$WORKDIR/find-size.txt"
 sudo umount "${LOOP}p2"
 
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.
