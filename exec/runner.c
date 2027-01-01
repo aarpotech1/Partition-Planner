@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "plan.h"
 #include "progress.h"
+#include "usage.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -759,6 +760,21 @@ int main(int argc, char **argv) {
             return 2;
         }
         return run_inspect(device);
+    }
+
+    if (commit || restore) {
+        char usage_reason[256];
+        int usage_rc = usage_check(device, usage_reason, sizeof(usage_reason));
+        if (usage_rc != 0) {
+            if (usage_rc == 1) {
+                fprintf(stderr, "Refusing to write %s: %s\n", device, usage_reason);
+            } else {
+                fprintf(stderr,
+                        "Refusing to write %s: cannot verify the device is unused (%s)\n",
+                        device, usage_reason[0] ? usage_reason : "unknown error");
+            }
+            return 1;
+        }
     }
 
     PartitionPlan plan;

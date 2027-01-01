@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c -lcrypto
+gcc -O2 -Wall -Wextra -o exec/runner exec/runner.c exec/plan.c exec/progress.c exec/usage.c -lcrypto
 python3 -m unittest discover -s tests -v
 
 WORKDIR="$(mktemp -d)"
@@ -54,6 +54,20 @@ sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-after.txt"
 grep -q "size: 256 MiB" "$WORKDIR/inspect-after.txt"
 grep -q "partitions: 1" "$WORKDIR/inspect-after.txt"
 grep -q 'label="root"' "$WORKDIR/inspect-after.txt"
+
+# A mounted partition must block any write; the guard names the partition.
+mkdir -p "$WORKDIR/mnt"
+sudo mkfs.ext4 -q "${LOOP}p2"
+sudo mount "${LOOP}p2" "$WORKDIR/mnt"
+if sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore \
+        > "$WORKDIR/guard.txt" 2>&1; then
+    echo "ERROR: restore succeeded while a partition was mounted" >&2
+    sudo umount "${LOOP}p2"
+    exit 1
+fi
+grep -q "Refusing to write" "$WORKDIR/guard.txt"
+grep -q "mounted at" "$WORKDIR/guard.txt"
+sudo umount "${LOOP}p2"
 
 sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore
 sudo udevadm settle
