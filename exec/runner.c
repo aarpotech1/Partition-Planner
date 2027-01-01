@@ -11,6 +11,7 @@
 #include <inttypes.h>
 #include <linux/fs.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define REGION_BYTES (1024 * 1024)
@@ -256,6 +258,578 @@ static int load_manifest(const char *manifest_path,
         return -1;
     }
     return 0;
+}
+
+/* Backup encryption: AES-256-GCM with a run-time passphrase or 32-byte key file.
+ * File layout: 8-byte magic, 16-byte PBKDF2 salt, 12-byte nonce, ciphertext, 16-byte tag.
+ * The salt and nonce are authenticated as associated data. Keys never touch disk. */
+
+#define ENC_MAGIC "PRTENC01"
+#define ENC_HEADER_BYTES 36
+#define ENC_TAG_BYTES 16
+#define PBKDF2_ITERATIONS 200000
+
+typedef struct {
+    bool use_key_file;
+    unsigned char key[32];
+    char passphrase[512];
+} BackupKey;
+
+static int read_whole_file(const char *path, unsigned char **out, size_t *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        perror(path);
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 256 * 1024 * 1024) {
+        fprintf(stderr, "%s: cannot determine a sane file size\n", path);
+        close(fd);
+        return -1;
+    }
+    unsigned char *buf = malloc((size_t)st.st_size);
+    if (!buf) {
+        fprintf(stderr, "Out of memory reading %s\n", path);
+        close(fd);
+        return -1;
+    }
+    if (pread_exact(fd, buf, (size_t)st.st_size, 0) != 0) {
+        fprintf(stderr, "Short read on %s\n", path);
+        free(buf);
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    *out = buf;
+    *out_len = (size_t)st.st_size;
+    return 0;
+}
+
+static int load_backup_key(BackupKey *key, const char *key_file) {
+    memset(key, 0, sizeof(*key));
+    if (key_file) {
+        key->use_key_file = true;
+        if (read_exact_file(key_file, key->key, 32, NULL) != 0) {
+            fprintf(stderr, "Key file must be exactly 32 bytes\n");
+            return -1;
+        }
+        return 0;
+    }
+
+    fprintf(stderr, "Backup passphrase (no echo): ");
+    fflush(stderr);
+    struct termios old_term, no_echo;
+    bool tty = isatty(fileno(stdin));
+    if (tty) {
+        tcgetattr(fileno(stdin), &old_term);
+        no_echo = old_term;
+        no_echo.c_lflag &= ~(ECHO);
+        tcsetattr(fileno(stdin), TCSANOW, &no_echo);
+    }
+    if (!fgets(key->passphrase, sizeof(key->passphrase), stdin)) {
+        if (tty) {
+            tcsetattr(fileno(stdin), TCSANOW, &old_term);
+        }
+        fprintf(stderr, "\nNo passphrase supplied\n");
+        return -1;
+    }
+    if (tty) {
+        tcsetattr(fileno(stdin), TCSANOW, &old_term);
+        fprintf(stderr, "\n");
+    }
+    size_t len = strlen(key->passphrase);
+    while (len > 0 && (key->passphrase[len - 1] == '\n' || key->passphrase[len - 1] == '\r')) {
+        key->passphrase[--len] = '\0';
+    }
+    if (len == 0) {
+        fprintf(stderr, "Empty passphrase refused\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int derive_enc_key(const BackupKey *key, const unsigned char *salt,
+                          unsigned char enc_key[32]) {
+    if (key->use_key_file) {
+        memcpy(enc_key, key->key, 32);
+        return 0;
+    }
+    if (PKCS5_PBKDF2_HMAC(key->passphrase, strlen(key->passphrase), salt, 16,
+                          PBKDF2_ITERATIONS, EVP_sha256(), 32, enc_key) != 1) {
+        return -1;
+    }
+    return 0;
+}
+
+static int encrypt_file_gcm(const unsigned char *plaintext, size_t len,
+                            const BackupKey *key, const char *out_path,
+                            char out_hex[SHA256_HEX_LEN + 1]) {
+    unsigned char header[ENC_HEADER_BYTES];
+    memcpy(header, ENC_MAGIC, 8);
+    if (RAND_bytes(header + 8, 16) != 1 || RAND_bytes(header + 24, 12) != 1) {
+        fprintf(stderr, "Could not generate random encryption material\n");
+        return -1;
+    }
+
+    unsigned char enc_key[32];
+    if (derive_enc_key(key, header + 8, enc_key) != 0) {
+        fprintf(stderr, "Key derivation failed\n");
+        return -1;
+    }
+
+    int ok = 0;
+    int len_i = 0;
+    long ct_len = 0;
+    unsigned char *ciphertext = malloc(len);
+    unsigned char tag[ENC_TAG_BYTES];
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (ciphertext && ctx &&
+        EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+        EVP_EncryptInit_ex(ctx, NULL, NULL, enc_key, header + 24) == 1 &&
+        EVP_EncryptUpdate(ctx, NULL, &len_i, header, ENC_HEADER_BYTES) == 1 &&
+        EVP_EncryptUpdate(ctx, ciphertext, &len_i, plaintext, (int)len) == 1) {
+        ct_len = len_i;
+        len_i = 0;
+        if (EVP_EncryptFinal_ex(ctx, ciphertext + ct_len, &len_i) == 1 &&
+            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, ENC_TAG_BYTES, tag) == 1) {
+            ok = 1;
+        }
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(enc_key, sizeof(enc_key));
+    if (!ok) {
+        fprintf(stderr, "AES-256-GCM encryption failed for %s\n", out_path);
+        free(ciphertext);
+        return -1;
+    }
+
+    size_t total = ENC_HEADER_BYTES + (size_t)ct_len + ENC_TAG_BYTES;
+    unsigned char *blob = malloc(total);
+    if (!blob) {
+        free(ciphertext);
+        return -1;
+    }
+    memcpy(blob, header, ENC_HEADER_BYTES);
+    memcpy(blob + ENC_HEADER_BYTES, ciphertext, (size_t)ct_len);
+    memcpy(blob + ENC_HEADER_BYTES + (size_t)ct_len, tag, ENC_TAG_BYTES);
+    free(ciphertext);
+
+    int rc = -1;
+    if (sha256_buffer(blob, total, out_hex) == 0) {
+        int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            perror(out_path);
+        } else if (write_exact_at(fd, 0, blob, total, NULL) == 0 && fsync(fd) == 0) {
+            rc = 0;
+        } else {
+            perror("write encrypted backup");
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+    OPENSSL_cleanse(blob, total);
+    free(blob);
+    return rc;
+}
+
+static int decrypt_file_gcm(const char *in_path, const BackupKey *key,
+                            unsigned char **out_plaintext, size_t *out_len) {
+    unsigned char *blob = NULL;
+    size_t blob_len = 0;
+    if (read_whole_file(in_path, &blob, &blob_len) != 0) {
+        return -1;
+    }
+    if (blob_len < ENC_HEADER_BYTES + ENC_TAG_BYTES ||
+        memcmp(blob, ENC_MAGIC, 8) != 0) {
+        fprintf(stderr, "%s is not an encrypted Drift backup\n", in_path);
+        free(blob);
+        return -1;
+    }
+
+    unsigned char enc_key[32];
+    if (derive_enc_key(key, blob + 8, enc_key) != 0) {
+        fprintf(stderr, "Key derivation failed for %s\n", in_path);
+        free(blob);
+        return -1;
+    }
+
+    size_t ct_len = blob_len - ENC_HEADER_BYTES - ENC_TAG_BYTES;
+    unsigned char *plaintext = malloc(ct_len ? ct_len : 1);
+    int ok = 0;
+    int len_i = 0;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (plaintext && ctx &&
+        EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+        EVP_DecryptInit_ex(ctx, NULL, NULL, enc_key, blob + 24) == 1 &&
+        EVP_DecryptUpdate(ctx, NULL, &len_i, blob, ENC_HEADER_BYTES) == 1 &&
+        EVP_DecryptUpdate(ctx, plaintext, &len_i, blob + ENC_HEADER_BYTES, (int)ct_len) == 1) {
+        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, ENC_TAG_BYTES,
+                                 blob + ENC_HEADER_BYTES + ct_len) == 1 &&
+             EVP_DecryptFinal_ex(ctx, plaintext + len_i, &len_i) == 1;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(enc_key, sizeof(enc_key));
+    if (!ok) {
+        fprintf(stderr,
+                "Authentication failed for %s: wrong key or corrupted ciphertext\n",
+                in_path);
+        OPENSSL_cleanse(plaintext, ct_len);
+        free(plaintext);
+        free(blob);
+        return -1;
+    }
+    free(blob);
+    *out_plaintext = plaintext;
+    *out_len = ct_len;
+    return 0;
+}
+
+/* Manifest with one or two named digest entries; the SHA-256 covers the
+ * ciphertext when entries carry the .enc suffix. */
+static int write_manifest_entries(const char *path, uint64_t size_bytes,
+                                  const char *name_a, const char *hex_a,
+                                  const char *name_b, const char *hex_b) {
+    char body[512];
+    int n;
+    if (name_b) {
+        n = snprintf(body, sizeof(body), "size_bytes=%llu\n%s  %s\n%s  %s\n",
+                     (unsigned long long)size_bytes, hex_a, name_a, hex_b, name_b);
+    } else {
+        n = snprintf(body, sizeof(body), "size_bytes=%llu\n%s  %s\n",
+                     (unsigned long long)size_bytes, hex_a, name_a);
+    }
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        return -1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror(path);
+        return -1;
+    }
+    int rc = (write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n, NULL) == 0 &&
+              fsync(fd) == 0) ? 0 : -1;
+    if (rc != 0) {
+        perror("write manifest");
+    }
+    close(fd);
+    return rc;
+}
+
+static bool manifest_digest_for(const char *manifest_path, const char *file_name,
+                                char out_hex[SHA256_HEX_LEN + 1], uint64_t *out_size) {
+    FILE *fp = fopen(manifest_path, "r");
+    if (!fp) {
+        return false;
+    }
+    char line[512];
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), fp)) {
+        unsigned long long size = 0;
+        char digest[128], name[128];
+        if (sscanf(line, "size_bytes=%llu", &size) == 1) {
+            if (out_size) {
+                *out_size = (uint64_t)size;
+            }
+        } else if (sscanf(line, "%64s  %127s", digest, name) == 2 &&
+                   strlen(digest) == SHA256_HEX_LEN && strcmp(name, file_name) == 0) {
+            memcpy(out_hex, digest, SHA256_HEX_LEN + 1);
+            found = true;
+        }
+    }
+    fclose(fp);
+    return found;
+}
+
+/* Encrypts the plaintext backups in a directory; plaintext is removed only
+ * after a verified round-trip, and the manifest is rewritten to cover ciphertext. */
+static int encrypt_backup_dir(const char *backup_dir, const BackupKey *key) {
+    char gpt_manifest[512], boot_manifest[512];
+    snprintf(gpt_manifest, sizeof(gpt_manifest), "%s/%s", backup_dir, MANIFEST_FILE);
+    snprintf(boot_manifest, sizeof(boot_manifest), "%s/%s", backup_dir, BOOT_MANIFEST_FILE);
+
+    int failures = 0;
+
+    /* The GPT head/tail pair travels together in one manifest. */
+    char head_path[512], tail_path[512], head_enc[512], tail_enc[512];
+    snprintf(head_path, sizeof(head_path), "%s/%s", backup_dir, HEAD_FILE);
+    snprintf(tail_path, sizeof(tail_path), "%s/%s", backup_dir, TAIL_FILE);
+    snprintf(head_enc, sizeof(head_enc), "%s/%s.enc", backup_dir, HEAD_FILE);
+    snprintf(tail_enc, sizeof(tail_enc), "%s/%s.enc", backup_dir, TAIL_FILE);
+
+    struct stat st;
+    bool head_exists = stat(head_path, &st) == 0;
+    bool tail_exists = stat(tail_path, &st) == 0;
+    bool head_encrypted = stat(head_enc, &st) == 0;
+    bool tail_encrypted = stat(tail_enc, &st) == 0;
+    if ((head_exists || tail_exists) && !(head_exists && tail_exists)) {
+        fprintf(stderr, "ENCRYPT: %s and %s must both be present; skipping the GPT pair\n",
+                HEAD_FILE, TAIL_FILE);
+        failures++;
+    } else if (head_exists) {
+        unsigned char *head_buf = NULL, *tail_buf = NULL, *check = NULL;
+        size_t head_len = 0, tail_len = 0, check_len = 0;
+        char head_hex[SHA256_HEX_LEN + 1], tail_hex[SHA256_HEX_LEN + 1];
+        if (read_whole_file(head_path, &head_buf, &head_len) != 0 ||
+            read_whole_file(tail_path, &tail_buf, &tail_len) != 0 ||
+            head_len != REGION_BYTES || tail_len != REGION_BYTES ||
+            encrypt_file_gcm(head_buf, head_len, key, head_enc, head_hex) != 0 ||
+            encrypt_file_gcm(tail_buf, tail_len, key, tail_enc, tail_hex) != 0 ||
+            decrypt_file_gcm(head_enc, key, &check, &check_len) != 0 ||
+            check_len != head_len || memcmp(check, head_buf, head_len) != 0) {
+            fprintf(stderr, "ENCRYPT FAILED: the GPT backup pair was not encrypted\n");
+            failures++;
+        } else {
+            OPENSSL_cleanse(check, check_len);
+            free(check);
+            check = NULL;
+            if (decrypt_file_gcm(tail_enc, key, &check, &check_len) != 0 ||
+                check_len != tail_len || memcmp(check, tail_buf, tail_len) != 0) {
+                fprintf(stderr, "ENCRYPT FAILED: the GPT backup pair was not encrypted\n");
+                failures++;
+            } else if (write_manifest_entries(gpt_manifest, 0, HEAD_FILE ".enc", head_hex,
+                                              TAIL_FILE ".enc", tail_hex) != 0) {
+                fprintf(stderr, "ENCRYPT FAILED: could not rewrite %s; plaintext kept\n",
+                        gpt_manifest);
+                failures++;
+            } else {
+                unlink(head_path);
+                unlink(tail_path);
+                printf("Drift by AArpotech 1: ENCRYPT OK: %s and %s encrypted; "
+                       "plaintext removed\n", HEAD_FILE, TAIL_FILE);
+            }
+        }
+        OPENSSL_cleanse(head_buf, head_len);
+        OPENSSL_cleanse(tail_buf, tail_len);
+        if (check) {
+            OPENSSL_cleanse(check, check_len);
+        }
+        free(head_buf);
+        free(tail_buf);
+        free(check);
+    } else if (head_encrypted && tail_encrypted) {
+        printf("Drift by AArpotech 1: ENCRYPT: the GPT backup pair is already encrypted\n");
+    } else {
+        printf("Drift by AArpotech 1: ENCRYPT: no GPT backups in %s\n", backup_dir);
+    }
+
+    /* The boot-sector backup lives in its own manifest. */
+    char boot_path[512], boot_enc[512];
+    snprintf(boot_path, sizeof(boot_path), "%s/%s", backup_dir, BOOT_BACKUP_FILE);
+    snprintf(boot_enc, sizeof(boot_enc), "%s/%s.enc", backup_dir, BOOT_BACKUP_FILE);
+    bool boot_exists = stat(boot_path, &st) == 0;
+    bool boot_encrypted = stat(boot_enc, &st) == 0;
+    if (boot_exists) {
+        unsigned char *boot_buf = NULL, *check = NULL;
+        size_t boot_len = 0, check_len = 0;
+        char boot_hex[SHA256_HEX_LEN + 1];
+        if (read_whole_file(boot_path, &boot_buf, &boot_len) != 0 ||
+            encrypt_file_gcm(boot_buf, boot_len, key, boot_enc, boot_hex) != 0 ||
+            decrypt_file_gcm(boot_enc, key, &check, &check_len) != 0 ||
+            check_len != boot_len || memcmp(check, boot_buf, boot_len) != 0) {
+            fprintf(stderr, "ENCRYPT FAILED: the boot-sector backup was not encrypted\n");
+            failures++;
+        } else if (write_manifest_entries(boot_manifest, 0, BOOT_BACKUP_FILE ".enc",
+                                          boot_hex, NULL, NULL) != 0) {
+            fprintf(stderr, "ENCRYPT FAILED: could not rewrite %s; plaintext kept\n",
+                    boot_manifest);
+            failures++;
+        } else {
+            unlink(boot_path);
+            printf("Drift by AArpotech 1: ENCRYPT OK: %s encrypted; plaintext removed\n",
+                   BOOT_BACKUP_FILE);
+        }
+        OPENSSL_cleanse(boot_buf, boot_len);
+        if (check) {
+            OPENSSL_cleanse(check, check_len);
+        }
+        free(boot_buf);
+        free(check);
+    } else if (boot_encrypted) {
+        printf("Drift by AArpotech 1: ENCRYPT: the boot-sector backup is already encrypted\n");
+    } else {
+        printf("Drift by AArpotech 1: ENCRYPT: no boot-sector backup in %s\n", backup_dir);
+    }
+
+    return failures ? 1 : 0;
+}
+
+/* Decrypts .enc backups back to plaintext after verifying each ciphertext
+ * digest against the manifest and each GCM authentication tag. The GPT
+ * head/tail pair is handled as one unit so its shared manifest keeps both
+ * entries until both are restored. */
+static int decrypt_backup_dir(const char *backup_dir, const BackupKey *key) {
+    char gpt_manifest[512], boot_manifest[512];
+    snprintf(gpt_manifest, sizeof(gpt_manifest), "%s/%s", backup_dir, MANIFEST_FILE);
+    snprintf(boot_manifest, sizeof(boot_manifest), "%s/%s", backup_dir, BOOT_MANIFEST_FILE);
+
+    int failures = 0;
+
+    char head_plain[512], tail_plain[512], head_enc[512], tail_enc[512];
+    snprintf(head_plain, sizeof(head_plain), "%s/%s", backup_dir, HEAD_FILE);
+    snprintf(tail_plain, sizeof(tail_plain), "%s/%s", backup_dir, TAIL_FILE);
+    snprintf(head_enc, sizeof(head_enc), "%s/%s.enc", backup_dir, HEAD_FILE);
+    snprintf(tail_enc, sizeof(tail_enc), "%s/%s.enc", backup_dir, TAIL_FILE);
+
+    struct stat st;
+    bool head_plain_ok = stat(head_plain, &st) == 0;
+    bool tail_plain_ok = stat(tail_plain, &st) == 0;
+    bool head_encrypted = stat(head_enc, &st) == 0;
+    bool tail_encrypted = stat(tail_enc, &st) == 0;
+    if (!head_plain_ok && !tail_plain_ok && head_encrypted && tail_encrypted) {
+        char want_head[SHA256_HEX_LEN + 1], want_tail[SHA256_HEX_LEN + 1];
+        uint64_t size_bytes = 0;
+        unsigned char *head_buf = NULL, *tail_buf = NULL, *plain = NULL;
+        size_t head_len = 0, tail_len = 0, plain_len = 0;
+        char got_head[SHA256_HEX_LEN + 1], got_tail[SHA256_HEX_LEN + 1];
+        char plain_head_hex[SHA256_HEX_LEN + 1], plain_tail_hex[SHA256_HEX_LEN + 1];
+
+        if (!manifest_digest_for(gpt_manifest, HEAD_FILE ".enc", want_head, &size_bytes) ||
+            !manifest_digest_for(gpt_manifest, TAIL_FILE ".enc", want_tail, NULL)) {
+            fprintf(stderr, "DECRYPT FAILED: %s does not cover the encrypted GPT pair\n",
+                    gpt_manifest);
+            failures++;
+        } else if (read_whole_file(head_enc, &head_buf, &head_len) != 0 ||
+                   read_whole_file(tail_enc, &tail_buf, &tail_len) != 0 ||
+                   sha256_buffer(head_buf, head_len, got_head) != 0 ||
+                   sha256_buffer(tail_buf, tail_len, got_tail) != 0 ||
+                   !hex_equal_const_time(got_head, want_head) ||
+                   !hex_equal_const_time(got_tail, want_tail)) {
+            fprintf(stderr, "DECRYPT FAILED: ciphertext does not match %s\n", gpt_manifest);
+            failures++;
+        } else if (decrypt_file_gcm(head_enc, key, &plain, &plain_len) != 0 ||
+                   plain_len != REGION_BYTES) {
+            failures++; /* decrypt_file_gcm already explained the failure. */
+        } else {
+            OPENSSL_cleanse(head_buf, head_len);
+            free(head_buf);
+            head_buf = NULL;
+            head_len = 0;
+            if (sha256_buffer(plain, plain_len, plain_head_hex) != 0) {
+                failures++;
+            } else {
+                unsigned char *head_out = malloc(REGION_BYTES);
+                if (!head_out) {
+                    failures++;
+                } else {
+                    memcpy(head_out, plain, REGION_BYTES);
+                    OPENSSL_cleanse(plain, plain_len);
+                    free(plain);
+                    plain = NULL;
+                    if (decrypt_file_gcm(tail_enc, key, &plain, &plain_len) != 0 ||
+                        plain_len != REGION_BYTES ||
+                        sha256_buffer(plain, plain_len, plain_tail_hex) != 0) {
+                        failures++;
+                    } else if (write_manifest_entries(gpt_manifest, size_bytes, HEAD_FILE,
+                                                      plain_head_hex, TAIL_FILE,
+                                                      plain_tail_hex) != 0) {
+                        fprintf(stderr, "DECRYPT FAILED: could not rewrite %s\n",
+                                gpt_manifest);
+                        failures++;
+                    } else {
+                        int head_fd = open(head_plain, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        int tail_fd = open(tail_plain, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        if (head_fd < 0 || tail_fd < 0 ||
+                            write_exact_at(head_fd, 0, head_out, REGION_BYTES, NULL) != 0 ||
+                            fsync(head_fd) != 0 ||
+                            write_exact_at(tail_fd, 0, plain, REGION_BYTES, NULL) != 0 ||
+                            fsync(tail_fd) != 0) {
+                            fprintf(stderr, "DECRYPT FAILED: could not write plaintext backups\n");
+                            failures++;
+                        } else {
+                            close(head_fd);
+                            close(tail_fd);
+                            unlink(head_enc);
+                            unlink(tail_enc);
+                            printf("Drift by AArpotech 1: DECRYPT OK: %s and %s restored "
+                                   "to plaintext\n", HEAD_FILE, TAIL_FILE);
+                        }
+                        if (head_fd >= 0) close(head_fd);
+                        if (tail_fd >= 0) close(tail_fd);
+                    }
+                    OPENSSL_cleanse(head_out, REGION_BYTES);
+                    free(head_out);
+                }
+            }
+        }
+        if (plain) {
+            OPENSSL_cleanse(plain, plain_len);
+            free(plain);
+        }
+        if (head_buf) {
+            OPENSSL_cleanse(head_buf, head_len);
+            free(head_buf);
+        }
+        if (tail_buf) {
+            OPENSSL_cleanse(tail_buf, tail_len);
+            free(tail_buf);
+        }
+    } else if (head_plain_ok && tail_plain_ok) {
+        printf("Drift by AArpotech 1: DECRYPT: the GPT backup pair is already plaintext\n");
+    } else {
+        printf("Drift by AArpotech 1: DECRYPT: no encrypted GPT backups in %s\n", backup_dir);
+    }
+
+    /* The boot-sector backup lives in its own manifest. */
+    char boot_plain[512], boot_enc[512];
+    snprintf(boot_plain, sizeof(boot_plain), "%s/%s", backup_dir, BOOT_BACKUP_FILE);
+    snprintf(boot_enc, sizeof(boot_enc), "%s/%s.enc", backup_dir, BOOT_BACKUP_FILE);
+    if (stat(boot_plain, &st) != 0 && stat(boot_enc, &st) == 0) {
+        char want_hex[SHA256_HEX_LEN + 1];
+        uint64_t size_bytes = 0;
+        unsigned char *blob = NULL, *plain = NULL;
+        size_t blob_len = 0, plain_len = 0;
+        char got_hex[SHA256_HEX_LEN + 1], plain_hex[SHA256_HEX_LEN + 1];
+        if (!manifest_digest_for(boot_manifest, BOOT_BACKUP_FILE ".enc", want_hex,
+                                 &size_bytes)) {
+            fprintf(stderr, "DECRYPT FAILED: no manifest entry for %s in %s\n",
+                    BOOT_BACKUP_FILE, boot_manifest);
+            failures++;
+        } else if (read_whole_file(boot_enc, &blob, &blob_len) != 0 ||
+                   sha256_buffer(blob, blob_len, got_hex) != 0 ||
+                   !hex_equal_const_time(got_hex, want_hex)) {
+            fprintf(stderr, "DECRYPT FAILED: ciphertext of %s does not match %s\n",
+                    BOOT_BACKUP_FILE, boot_manifest);
+            failures++;
+        } else if (decrypt_file_gcm(boot_enc, key, &plain, &plain_len) != 0 ||
+                   sha256_buffer(plain, plain_len, plain_hex) != 0) {
+            failures++; /* decrypt_file_gcm already explained the failure. */
+        } else if (write_manifest_entries(boot_manifest, size_bytes, BOOT_BACKUP_FILE,
+                                          plain_hex, NULL, NULL) != 0) {
+            fprintf(stderr, "DECRYPT FAILED: could not rewrite %s\n", boot_manifest);
+            failures++;
+        } else {
+            int fd = open(boot_plain, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd < 0) {
+                perror(boot_plain);
+                failures++;
+            } else if (write_exact_at(fd, 0, plain, plain_len, NULL) == 0 && fsync(fd) == 0) {
+                close(fd);
+                unlink(boot_enc);
+                printf("Drift by AArpotech 1: DECRYPT OK: %s restored to plaintext\n",
+                       BOOT_BACKUP_FILE);
+            } else {
+                perror("write decrypted backup");
+                close(fd);
+                failures++;
+            }
+        }
+        OPENSSL_cleanse(plain, plain_len);
+        OPENSSL_cleanse(blob, blob_len);
+        free(plain);
+        free(blob);
+    } else if (stat(boot_plain, &st) == 0) {
+        printf("Drift by AArpotech 1: DECRYPT: the boot-sector backup is already plaintext\n");
+    } else {
+        printf("Drift by AArpotech 1: DECRYPT: no encrypted boot-sector backup in %s\n",
+               backup_dir);
+    }
+
+    return failures ? 1 : 0;
 }
 
 static int reload_partitions(const char *device) {
@@ -1428,6 +2002,9 @@ int main(int argc, char **argv) {
     bool app_uninstall = false;
     bool find_files = false;
     bool find_duplicates = false;
+    bool encrypt_backups = false;
+    bool decrypt_backups = false;
+    const char *key_file = NULL;
     FindOptions find_options;
     memset(&find_options, 0, sizeof(find_options));
     find_options.newer_than_days = -1;
@@ -1469,6 +2046,12 @@ int main(int argc, char **argv) {
             find_files = true;
         } else if (strcmp(argv[i], "--find-duplicates") == 0) {
             find_duplicates = true;
+        } else if (strcmp(argv[i], "--encrypt-backups") == 0) {
+            encrypt_backups = true;
+        } else if (strcmp(argv[i], "--decrypt-backups") == 0) {
+            decrypt_backups = true;
+        } else if (strcmp(argv[i], "--key-file") == 0 && i + 1 < argc) {
+            key_file = argv[++i];
         } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
             snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
             find_options.have_root = true;
@@ -1539,10 +2122,11 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n"
                 "  %s --app-uninstall --commit\n"
+                "  %s (--encrypt-backups | --decrypt-backups) --backup-dir DIR [--key-file FILE]\n"
                 "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
                 "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -1557,6 +2141,27 @@ int main(int argc, char **argv) {
             return 1;
         }
         return run_app_uninstall();
+    }
+
+    if (encrypt_backups || decrypt_backups) {
+        if (encrypt_backups && decrypt_backups) {
+            fprintf(stderr, "Choose either --encrypt-backups or --decrypt-backups, not both\n");
+            return 2;
+        }
+        if (device || plan_path || restore || inspect || analyze || boot_clean || mkfs ||
+            fsck_mode || defrag_mode || app_uninstall || find_files || find_duplicates) {
+            fprintf(stderr, "--encrypt-backups and --decrypt-backups take no --device and "
+                            "cannot be combined with other modes\n");
+            return 2;
+        }
+        BackupKey backup_key;
+        if (load_backup_key(&backup_key, key_file) != 0) {
+            return 1;
+        }
+        int rc = encrypt_backups ? encrypt_backup_dir(backup_dir, &backup_key)
+                                 : decrypt_backup_dir(backup_dir, &backup_key);
+        OPENSSL_cleanse(&backup_key, sizeof(backup_key));
+        return rc;
     }
 
     if (find_files || find_duplicates) {

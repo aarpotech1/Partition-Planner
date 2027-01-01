@@ -111,6 +111,26 @@ test -s "$WORKDIR/backup/boot-clean.sha256"
 PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
 test "$PART_NUMBERS" = "2"
 
+# Backup encryption: encrypt with a passphrase, manifest covers ciphertext,
+# a wrong passphrase is refused, and decryption restores plaintext.
+echo "drift-test-passphrase" | sudo ./exec/runner --encrypt-backups \
+    --backup-dir "$WORKDIR/backup" > "$WORKDIR/enc.txt"
+grep -q "ENCRYPT OK" "$WORKDIR/enc.txt"
+test -e "$WORKDIR/backup/gpt-head-1m.bin.enc"
+test ! -e "$WORKDIR/backup/gpt-head-1m.bin"
+grep -q "gpt-head-1m.bin.enc" "$WORKDIR/backup/gpt-backup.sha256"
+grep -q "mbr-boot-sector.bin.enc" "$WORKDIR/backup/boot-clean.sha256"
+if echo "wrong-passphrase" | sudo ./exec/runner --decrypt-backups \
+        --backup-dir "$WORKDIR/backup" > /dev/null 2>&1; then
+    echo "ERROR: decryption accepted a wrong passphrase" >&2
+    exit 1
+fi
+echo "drift-test-passphrase" | sudo ./exec/runner --decrypt-backups \
+    --backup-dir "$WORKDIR/backup" > "$WORKDIR/dec.txt"
+grep -q "DECRYPT OK" "$WORKDIR/dec.txt"
+test -s "$WORKDIR/backup/gpt-head-1m.bin"
+test -s "$WORKDIR/backup/mbr-boot-sector.bin"
+
 sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-after.txt"
 grep -q "size: 256 MiB" "$WORKDIR/inspect-after.txt"
 grep -q "partitions: 1" "$WORKDIR/inspect-after.txt"
