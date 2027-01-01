@@ -9,7 +9,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <linux/fs.h>
+#include <mntent.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <pwd.h>
@@ -20,6 +22,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -2349,6 +2352,418 @@ static int run_inspect(const char *device) {
     return 0;
 }
 
+#define REPORT_MOUNT_PATH_MAX 512
+#define REPORT_FS_TYPE_MAX 64
+
+typedef struct ReportFilesystem {
+    char type[REPORT_FS_TYPE_MAX];
+    char mountpoint[REPORT_MOUNT_PATH_MAX];
+    bool have_usage;
+    uint64_t size_bytes;
+    uint64_t used_bytes;
+    uint64_t available_bytes;
+    struct ReportFilesystem *next;
+} ReportFilesystem;
+
+static int scan_report_device(int fd, uint64_t size_bytes, uint32_t sector_size,
+                              AnalyzeReport *report, uint64_t *sectors_scanned) {
+    memset(report, 0, sizeof(*report));
+    *sectors_scanned = 0;
+    if (sector_size < 512 || size_bytes == 0) {
+        fprintf(stderr, "Invalid block device size or sector size\n");
+        return -1;
+    }
+
+    uint64_t total_lbas = size_bytes / sector_size;
+    size_t chunk_bytes = 1024 * 1024;
+    if ((size_t)sector_size > chunk_bytes) {
+        chunk_bytes = sector_size;
+    }
+    unsigned char *buf = malloc(chunk_bytes);
+    unsigned char *probe = malloc(sector_size);
+    if (!buf || !probe) {
+        fprintf(stderr, "Out of memory scanning device for report\n");
+        free(buf);
+        free(probe);
+        return -1;
+    }
+
+    uint64_t scanned = 0;
+    for (uint64_t lba = 0; lba < total_lbas;) {
+        uint64_t chunk_lbas = chunk_bytes / sector_size;
+        if (lba + chunk_lbas > total_lbas) {
+            chunk_lbas = total_lbas - lba;
+        }
+        size_t chunk_len = (size_t)(chunk_lbas * sector_size);
+        bool readable = true;
+        size_t done = 0;
+        while (readable && done < chunk_len) {
+            ssize_t n = pread(fd, buf + done, chunk_len - done,
+                              (off_t)(lba * sector_size + done));
+            if (n > 0) {
+                done += (size_t)n;
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                readable = false;
+            }
+        }
+        if (!readable) {
+            analyze_chunk_sectorwise(fd, sector_size, lba, chunk_lbas, probe, report);
+        }
+        lba += chunk_lbas;
+        scanned += chunk_len;
+        progress_bar("Analyzing for report", scanned, size_bytes);
+    }
+    progress_end();
+    free(buf);
+    free(probe);
+    *sectors_scanned = total_lbas;
+    return 0;
+}
+
+static void report_partition_path(const char *device, uint32_t number,
+                                  char *out, size_t out_size) {
+    const char *base = strrchr(device, '/');
+    base = base ? base + 1 : device;
+    char separator = *base && isdigit((unsigned char)base[strlen(base) - 1]) ? 'p' : '\0';
+    if (separator) {
+        snprintf(out, out_size, "%s%c%u", device, separator, number);
+    } else {
+        snprintf(out, out_size, "%s%u", device, number);
+    }
+}
+
+static uint64_t report_blocks_to_bytes(uint64_t blocks, uint64_t block_size) {
+    if (block_size != 0 && blocks > UINT64_MAX / block_size) {
+        return UINT64_MAX;
+    }
+    return blocks * block_size;
+}
+
+static bool report_filesystem_label(const char *partition_path,
+                                    char *label, size_t label_size) {
+    char *argv[] = {(char *)"blkid", (char *)"-s", (char *)"LABEL", (char *)"-o",
+                    (char *)"value", (char *)partition_path, NULL};
+    char *output = NULL;
+    int exit_code = -1;
+    bool found = run_tool_capture(argv, "Reading filesystem label", &exit_code, &output) == 0 &&
+                 output && output[0];
+    if (found) {
+        size_t length = strlen(output);
+        while (length > 0 && (output[length - 1] == '\n' || output[length - 1] == '\r')) {
+            output[--length] = '\0';
+        }
+        if (length == 0 || length >= label_size) {
+            found = false;
+        } else {
+            memcpy(label, output, length + 1);
+        }
+    }
+    free(output);
+    return found;
+}
+
+static void free_report_filesystems(ReportFilesystem *filesystems[PARTMGR_MAX_PARTITIONS],
+                                    size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        ReportFilesystem *fs = filesystems[i];
+        while (fs) {
+            ReportFilesystem *next = fs->next;
+            free(fs);
+            fs = next;
+        }
+        filesystems[i] = NULL;
+    }
+}
+
+static int collect_report_filesystems(const char *device,
+                                      const DevicePartition *partitions,
+                                      size_t partition_count,
+                                      ReportFilesystem *filesystems[PARTMGR_MAX_PARTITIONS],
+                                      char labels[PARTMGR_MAX_PARTITIONS][256],
+                                      bool have_labels[PARTMGR_MAX_PARTITIONS]) {
+    dev_t partition_devices[PARTMGR_MAX_PARTITIONS];
+    bool have_partition_device[PARTMGR_MAX_PARTITIONS] = {false};
+    char partition_paths[PARTMGR_MAX_PARTITIONS][PARTMGR_DEVICE_PATH_MAX + 32];
+    for (size_t i = 0; i < partition_count; i++) {
+        report_partition_path(device, partitions[i].number, partition_paths[i],
+                              sizeof(partition_paths[i]));
+        struct stat st;
+        if (stat(partition_paths[i], &st) == 0 && S_ISBLK(st.st_mode)) {
+            partition_devices[i] = st.st_rdev;
+            have_partition_device[i] = true;
+        }
+    }
+
+    FILE *mounts = setmntent("/proc/mounts", "r");
+    if (!mounts) {
+        fprintf(stderr, "Cannot read /proc/mounts: %s\n", strerror(errno));
+        return -1;
+    }
+    struct mntent *entry;
+    while ((entry = getmntent(mounts)) != NULL) {
+        struct stat source_stat;
+        if (stat(entry->mnt_fsname, &source_stat) != 0 || !S_ISBLK(source_stat.st_mode)) {
+            continue;
+        }
+        for (size_t i = 0; i < partition_count; i++) {
+            if (!have_partition_device[i] || partition_devices[i] != source_stat.st_rdev) {
+                continue;
+            }
+            ReportFilesystem *fs = calloc(1, sizeof(*fs));
+            if (!fs) {
+                fprintf(stderr, "Out of memory collecting mounted filesystem details\n");
+                endmntent(mounts);
+                return -1;
+            }
+            snprintf(fs->type, sizeof(fs->type), "%s", entry->mnt_type);
+            snprintf(fs->mountpoint, sizeof(fs->mountpoint), "%s", entry->mnt_dir);
+            struct statvfs usage;
+            if (statvfs(entry->mnt_dir, &usage) == 0) {
+                fs->size_bytes = report_blocks_to_bytes(usage.f_blocks, usage.f_frsize);
+                uint64_t free_bytes = report_blocks_to_bytes(usage.f_bfree, usage.f_frsize);
+                fs->available_bytes = report_blocks_to_bytes(usage.f_bavail, usage.f_frsize);
+                fs->used_bytes = free_bytes <= fs->size_bytes ? fs->size_bytes - free_bytes : 0;
+                fs->have_usage = true;
+            }
+            ReportFilesystem **tail = &filesystems[i];
+            while (*tail) {
+                tail = &(*tail)->next;
+            }
+            *tail = fs;
+            if (!have_labels[i]) {
+                have_labels[i] = report_filesystem_label(partition_paths[i], labels[i], 256);
+            }
+            break;
+        }
+    }
+    endmntent(mounts);
+    return 0;
+}
+
+static void report_json_string(FILE *out, const char *value) {
+    fputc('"', out);
+    for (const unsigned char *c = (const unsigned char *)value; *c; c++) {
+        switch (*c) {
+            case '"': fputs("\\\"", out); break;
+            case '\\': fputs("\\\\", out); break;
+            case '\b': fputs("\\b", out); break;
+            case '\f': fputs("\\f", out); break;
+            case '\n': fputs("\\n", out); break;
+            case '\r': fputs("\\r", out); break;
+            case '\t': fputs("\\t", out); break;
+            default:
+                if (*c < 0x20) {
+                    fprintf(out, "\\u%04x", *c);
+                } else {
+                    fputc(*c, out);
+                }
+        }
+    }
+    fputc('"', out);
+}
+
+static int write_disk_report(FILE *out, const char *device, uint64_t size_bytes,
+                             uint32_t sector_size, const DevicePartition *partitions,
+                             size_t partition_count,
+                             ReportFilesystem *filesystems[PARTMGR_MAX_PARTITIONS],
+                             char labels[PARTMGR_MAX_PARTITIONS][256],
+                             bool have_labels[PARTMGR_MAX_PARTITIONS],
+                             const AnalyzeReport *health, uint64_t sectors_scanned) {
+    fputs("{\n  \"report_version\": 1,\n  \"device\": ", out);
+    report_json_string(out, device);
+    fprintf(out, ",\n  \"size_bytes\": %llu,\n  \"sector_size_bytes\": %u,\n  \"partitions\": [",
+            (unsigned long long)size_bytes, sector_size);
+    for (size_t i = 0; i < partition_count; i++) {
+        const DevicePartition *part = &partitions[i];
+        uint64_t partition_bytes = (part->end_lba - part->start_lba + 1) * sector_size;
+        fprintf(out, "%s\n    {\"number\": %u, \"start_lba\": %llu, \"end_lba\": %llu, \"size_bytes\": %llu, \"partition_label\": ",
+                i ? "," : "", part->number, (unsigned long long)part->start_lba,
+                (unsigned long long)part->end_lba, (unsigned long long)partition_bytes);
+        if (part->label[0]) report_json_string(out, part->label); else fputs("null", out);
+        fputs(", \"filesystems\": [", out);
+        ReportFilesystem *fs = filesystems[i];
+        bool first_fs = true;
+        while (fs) {
+            fprintf(out, "%s{\"type\": ", first_fs ? "" : ",");
+            report_json_string(out, fs->type);
+            fputs(", \"label\": ", out);
+            if (have_labels[i]) report_json_string(out, labels[i]); else fputs("null", out);
+            fputs(", \"mountpoint\": ", out);
+            report_json_string(out, fs->mountpoint);
+            if (fs->have_usage) {
+                fprintf(out, ", \"size_bytes\": %llu, \"used_bytes\": %llu, \"available_bytes\": %llu}",
+                        (unsigned long long)fs->size_bytes,
+                        (unsigned long long)fs->used_bytes,
+                        (unsigned long long)fs->available_bytes);
+            } else {
+                fputs(", \"size_bytes\": null, \"used_bytes\": null, \"available_bytes\": null}", out);
+            }
+            first_fs = false;
+            fs = fs->next;
+        }
+        fputs("]}", out);
+    }
+    uint64_t suspect_bytes = health->bad_sectors * (uint64_t)sector_size;
+    fprintf(out,
+            "\n  ],\n  \"health\": {\"sectors_scanned\": %llu, \"unreadable_sectors\": %llu, "
+            "\"healthy_bytes\": %llu, \"suspect_bytes\": %llu, "
+            "\"unreadable_regions_truncated\": %s, \"unreadable_regions\": [",
+            (unsigned long long)sectors_scanned, (unsigned long long)health->bad_sectors,
+            (unsigned long long)(size_bytes - suspect_bytes),
+            (unsigned long long)suspect_bytes, health->regions_truncated ? "true" : "false");
+    for (size_t i = 0; i < health->region_count; i++) {
+        const BadRegion *region = &health->regions[i];
+        fprintf(out, "%s{\"start_lba\": %llu, \"end_lba\": %llu, "
+                     "\"start_byte\": %llu, \"end_byte\": %llu}",
+                i ? "," : "", (unsigned long long)region->start_lba,
+                (unsigned long long)region->end_lba,
+                (unsigned long long)(region->start_lba * sector_size),
+                (unsigned long long)((region->end_lba + 1) * sector_size - 1));
+    }
+    fputs("]}\n}\n", out);
+    return ferror(out) ? -1 : 0;
+}
+
+static bool report_output_is_on_device(const char *report_path, const char *device,
+                                       size_t partition_count,
+                                       ReportFilesystem *filesystems[PARTMGR_MAX_PARTITIONS]) {
+    struct stat target_stat;
+    bool have_target_stat = stat(device, &target_stat) == 0 && S_ISBLK(target_stat.st_mode);
+    struct stat output_stat;
+    bool output_exists = stat(report_path, &output_stat) == 0;
+    if (output_exists && S_ISBLK(output_stat.st_mode)) {
+        return true;
+    }
+    if (have_target_stat && output_exists && output_stat.st_dev == target_stat.st_rdev) {
+        return true;
+    }
+    dev_t output_fs = 0;
+    if (output_exists) {
+        output_fs = output_stat.st_dev;
+    } else {
+        char parent[PATH_MAX];
+        if (strlen(report_path) >= sizeof(parent)) {
+            return false;
+        }
+        snprintf(parent, sizeof(parent), "%s", report_path);
+        char *slash = strrchr(parent, '/');
+        if (!slash) {
+            snprintf(parent, sizeof(parent), ".");
+        } else if (slash == parent) {
+            slash[1] = '\0';
+        } else {
+            *slash = '\0';
+        }
+        struct stat parent_stat;
+        if (stat(parent, &parent_stat) != 0) {
+            return false;
+        }
+        output_fs = parent_stat.st_dev;
+    }
+
+    for (size_t i = 0; i < partition_count; i++) {
+        for (ReportFilesystem *fs = filesystems[i]; fs; fs = fs->next) {
+            struct stat mount_stat;
+            if (stat(fs->mountpoint, &mount_stat) == 0 && mount_stat.st_dev == output_fs) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static int run_report(const char *device, const char *report_path) {
+    int fd = open(device, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "Cannot open %s for report: %s\n", device, strerror(errno));
+        return 1;
+    }
+    uint64_t size_bytes = 0;
+    int sector_size_value = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 ||
+        ioctl(fd, BLKSSZGET, &sector_size_value) < 0 || sector_size_value <= 0) {
+        fprintf(stderr, "Invalid block device size or sector size on %s\n", device);
+        close(fd);
+        return 1;
+    }
+    uint32_t sector_size = (uint32_t)sector_size_value;
+    DevicePartition partitions[PARTMGR_MAX_PARTITIONS];
+    size_t partition_count = 0;
+    char layout_error[256] = {0};
+    if (read_gpt_layout(fd, size_bytes, sector_size, partitions, PARTMGR_MAX_PARTITIONS,
+                        &partition_count, layout_error, sizeof(layout_error)) != 0) {
+        fprintf(stderr, "Could not read partition layout for %s: %s\n", device, layout_error);
+        close(fd);
+        return 1;
+    }
+    AnalyzeReport health;
+    uint64_t sectors_scanned = 0;
+    if (scan_report_device(fd, size_bytes, sector_size, &health, &sectors_scanned) != 0) {
+        close(fd);
+        return 1;
+    }
+    close(fd);
+
+    ReportFilesystem *filesystems[PARTMGR_MAX_PARTITIONS] = {0};
+    char labels[PARTMGR_MAX_PARTITIONS][256] = {{0}};
+    bool have_labels[PARTMGR_MAX_PARTITIONS] = {false};
+    if (collect_report_filesystems(device, partitions, partition_count,
+                                   filesystems, labels, have_labels) != 0) {
+        free_report_filesystems(filesystems, partition_count);
+        return 1;
+    }
+    if (report_path && report_output_is_on_device(report_path, device, partition_count,
+                                                  filesystems)) {
+        fprintf(stderr, "Refusing to write the report onto the device being reported\n");
+        free_report_filesystems(filesystems, partition_count);
+        return 1;
+    }
+
+    char *json = NULL;
+    size_t json_size = 0;
+    FILE *stream = open_memstream(&json, &json_size);
+    if (!stream) {
+        fprintf(stderr, "Could not allocate disk report: %s\n", strerror(errno));
+        free_report_filesystems(filesystems, partition_count);
+        return 1;
+    }
+    int rc = write_disk_report(stream, device, size_bytes, sector_size, partitions,
+                               partition_count, filesystems, labels, have_labels,
+                               &health, sectors_scanned);
+    if (fclose(stream) != 0) {
+        rc = -1;
+    }
+    free_report_filesystems(filesystems, partition_count);
+    if (rc != 0) {
+        fprintf(stderr, "Could not serialize disk report\n");
+        free(json);
+        return 1;
+    }
+
+    FILE *out = stdout;
+    if (report_path) {
+        out = fopen(report_path, "w");
+        if (!out) {
+            fprintf(stderr, "Cannot write report %s: %s\n", report_path, strerror(errno));
+            free(json);
+            return 1;
+        }
+    }
+    bool write_ok = fwrite(json, 1, json_size, out) == json_size && fflush(out) == 0;
+    if (report_path && fclose(out) != 0) {
+        write_ok = false;
+    }
+    free(json);
+    if (!write_ok) {
+        fprintf(stderr, "Failed to write disk report%s%s\n", report_path ? " to " : "",
+                report_path ? report_path : "");
+        return 1;
+    }
+    return 0;
+}
+
 /* Table cloning: stage a plan from a source device's current GPT layout.
  * Only the layout is staged; partition contents are never copied. */
 
@@ -2527,6 +2942,8 @@ int main(int argc, char **argv) {
     bool restore = false;
     bool inspect = false;
     bool analyze = false;
+    bool report_mode = false;
+    const char *report_file = NULL;
     bool boot_clean = false;
     bool wipe_partition = false;
     int wipe_partition_number = 0;
@@ -2575,6 +2992,10 @@ int main(int argc, char **argv) {
             inspect = true;
         } else if (strcmp(argv[i], "--analyze") == 0) {
             analyze = true;
+        } else if (strcmp(argv[i], "--report") == 0) {
+            report_mode = true;
+        } else if (strcmp(argv[i], "--report-file") == 0 && i + 1 < argc) {
+            report_file = argv[++i];
         } else if (strcmp(argv[i], "--boot-clean") == 0) {
             boot_clean = true;
         } else if (strcmp(argv[i], "--wipe-partition") == 0 && i + 1 < argc) {
@@ -2686,7 +3107,8 @@ int main(int argc, char **argv) {
 
     if (list_plans) {
         if (device || plan_path || use_plan_name || restore || inspect || analyze ||
-            boot_clean || wipe_partition || wipe_random_pass || mkfs || fsck_mode ||
+            report_mode || report_file || boot_clean || wipe_partition || wipe_random_pass ||
+            mkfs || fsck_mode ||
             defrag_mode || app_uninstall || encrypt_backups || decrypt_backups ||
             find_files || find_duplicates || luks_encrypt || luks_open ||
             close_encrypted || clone_table) {
@@ -2724,6 +3146,25 @@ int main(int argc, char **argv) {
         plan_path = resolved_plan;
     }
 
+    if (report_file && !report_mode) {
+        fprintf(stderr, "--report-file requires --report\n");
+        return 2;
+    }
+    if (report_mode) {
+        if (!device) {
+            fprintf(stderr, "--report requires --device\n");
+            return 2;
+        }
+        if ((report_file && !report_file[0]) || commit || restore || inspect || analyze ||
+            plan_path || boot_clean || wipe_partition || wipe_random_pass || mkfs ||
+            fsck_mode || fsck_repair || defrag_mode || defrag_run || app_uninstall ||
+            find_files || find_duplicates || encrypt_backups || decrypt_backups ||
+            luks_encrypt || luks_open || close_encrypted || clone_table || source_device) {
+            fprintf(stderr, "--report cannot be combined with other operation modes\n");
+            return 2;
+        }
+    }
+
     if (wipe_random_pass && !wipe_partition) {
         fprintf(stderr, "--random-pass is valid only with --wipe-partition\n");
         return 2;
@@ -2751,8 +3192,8 @@ int main(int argc, char **argv) {
     }
 
     if (!device || (commit && restore) ||
-        (!restore && !plan_path && !inspect && !boot_clean && !clone_table &&
-         !wipe_partition)) {
+        (!restore && !plan_path && !inspect && !report_mode && !boot_clean &&
+         !clone_table && !wipe_partition)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
@@ -2764,6 +3205,7 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --plan plan.json --wipe-partition NUM --commit [--random-pass] [--backup-dir DIR]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n"
+                "  %s --device /dev/loopN --report [--report-file PATH] [--allow-real-disk]\n"
                 "  %s --app-uninstall --commit\n"
                 "  %s (--encrypt-backups | --decrypt-backups) --backup-dir DIR [--key-file FILE]\n"
                 "  %s --device /dev/loopN --plan plan.json --encrypt-partition NUM --commit [--key-file FILE] [--mapper-name NAME]\n"
@@ -2966,6 +3408,10 @@ int main(int argc, char **argv) {
             return 2;
         }
         return run_analyze(device);
+    }
+
+    if (report_mode) {
+        return run_report(device, report_file);
     }
 
     /* e4defrag requires a mounted filesystem, so the in-use guard (which refuses

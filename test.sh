@@ -102,6 +102,21 @@ sudo ./exec/runner --find-duplicates --find-root "$WORKDIR/mnt" > "$WORKDIR/dupe
 grep -q "hello-copy.txt" "$WORKDIR/dupes.txt"
 grep -q "2 identical file(s)" "$WORKDIR/dupes.txt"
 grep -q "6 byte(s) wasted" "$WORKDIR/dupes.txt"
+
+# Full disk report: JSON includes layout, health, and mounted filesystem usage.
+sudo ./exec/runner --device "$LOOP" --report > "$WORKDIR/report-stdout.json"
+sudo ./exec/runner --device "$LOOP" --report --report-file "$WORKDIR/report-file.json"
+cmp "$WORKDIR/report-stdout.json" "$WORKDIR/report-file.json"
+python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["report_version"] == 1; p=next(p for p in r["partitions"] if p["number"] == 2); assert r["health"]["unreadable_sectors"] == 0; assert p["size_bytes"] > 0; f=p["filesystems"][0]; assert f["type"] == "ext4" and f["label"] == "root"; assert f["mountpoint"] == sys.argv[2]; assert f["size_bytes"] > 0 and f["used_bytes"] >= 0 and f["available_bytes"] >= 0' \
+    "$WORKDIR/report-stdout.json" "$WORKDIR/mnt"
+if sudo ./exec/runner --device "$LOOP" --report --report-file "$WORKDIR/mnt/report.json" \
+        > "$WORKDIR/report-guard.txt" 2>&1; then
+    echo "ERROR: report was written to the reported disk" >&2
+    exit 1
+fi
+grep -q "Refusing to write the report onto the device" "$WORKDIR/report-guard.txt"
+test ! -e "$WORKDIR/mnt/report.json"
+
 sudo umount "${LOOP}p2"
 
 # LUKS: refuses dry-run, initializes with a key file, opens, and closes.
