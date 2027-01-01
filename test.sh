@@ -91,6 +91,13 @@ grep -q "0 match(es)" "$WORKDIR/find-big.txt"
 sudo ./exec/runner --find-files --find-root "$WORKDIR/mnt" --name hello --max-size 16 \
     > "$WORKDIR/find-size.txt"
 grep -q "hello.txt" "$WORKDIR/find-size.txt"
+
+# Duplicate finder: identical content is grouped and wasted space reported.
+sudo sh -c "cp '$WORKDIR/mnt/hello.txt' '$WORKDIR/mnt/hello-copy.txt'"
+sudo ./exec/runner --find-duplicates --find-root "$WORKDIR/mnt" > "$WORKDIR/dupes.txt"
+grep -q "hello-copy.txt" "$WORKDIR/dupes.txt"
+grep -q "2 identical file(s)" "$WORKDIR/dupes.txt"
+grep -q "6 byte(s) wasted" "$WORKDIR/dupes.txt"
 sudo umount "${LOOP}p2"
 
 # Boot-sector cleanup: refuses in dry-run, wipes with --commit, keeps the table.

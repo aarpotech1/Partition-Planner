@@ -26,4 +26,11 @@ typedef struct {
  */
 int run_find_files(const FindOptions *options, const PartitionPlan *plan);
 
+/*
+ * Read-only scan of a mounted filesystem for groups of files with identical
+ * content (size, then a sample hash, then full byte comparison). The plan may
+ * be NULL when a root directory was given directly. Never modifies anything.
+ */
+int run_find_duplicates(const FindOptions *options, const PartitionPlan *plan);
+
 #endif

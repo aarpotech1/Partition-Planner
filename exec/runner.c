@@ -1427,6 +1427,7 @@ int main(int argc, char **argv) {
     int defrag_partition = 0;
     bool app_uninstall = false;
     bool find_files = false;
+    bool find_duplicates = false;
     FindOptions find_options;
     memset(&find_options, 0, sizeof(find_options));
     find_options.newer_than_days = -1;
@@ -1466,6 +1467,8 @@ int main(int argc, char **argv) {
             app_uninstall = true;
         } else if (strcmp(argv[i], "--find-files") == 0) {
             find_files = true;
+        } else if (strcmp(argv[i], "--find-duplicates") == 0) {
+            find_duplicates = true;
         } else if (strcmp(argv[i], "--find-root") == 0 && i + 1 < argc) {
             snprintf(find_options.root, sizeof(find_options.root), "%s", argv[++i]);
             find_options.have_root = true;
@@ -1536,9 +1539,10 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n"
                 "  %s --app-uninstall --commit\n"
-                "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n",
+                "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
+                "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0]);
+                argv[0], argv[0], argv[0]);
         return 2;
     }
 
@@ -1555,10 +1559,18 @@ int main(int argc, char **argv) {
         return run_app_uninstall();
     }
 
-    if (find_files) {
+    if (find_files || find_duplicates) {
+        if (find_files && find_duplicates) {
+            fprintf(stderr, "Choose either --find-files or --find-duplicates, not both\n");
+            return 2;
+        }
         if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode || defrag_mode ||
             app_uninstall || commit) {
-            fprintf(stderr, "--find-files is read-only and cannot be combined with other modes\n");
+            fprintf(stderr, "--find-files and --find-duplicates are read-only and cannot be combined with other modes\n");
+            return 2;
+        }
+        if (find_duplicates && find_options.have_pattern) {
+            fprintf(stderr, "--name does not apply to --find-duplicates\n");
             return 2;
         }
         if (find_options.have_root && find_options.partition_number != 0) {
@@ -1566,17 +1578,20 @@ int main(int argc, char **argv) {
             return 2;
         }
         if (!find_options.have_root && find_options.partition_number == 0) {
-            fprintf(stderr, "--find-files needs a search root: pass --find-root DIR, "
-                            "or --plan with --find-partition NUM\n");
+            fprintf(stderr, "--find-files and --find-duplicates need a search root: pass "
+                            "--find-root DIR, or --plan with --find-partition NUM\n");
             return 2;
         }
-        if (!find_options.have_pattern) {
+        if (find_files && !find_options.have_pattern) {
             fprintf(stderr, "--find-files needs a name filter: pass --name PATTERN "
                             "(use --name '*' to match everything)\n");
             return 2;
         }
         if (find_options.have_root) {
-            return run_find_files(&find_options, NULL);
+            if (find_files) {
+                return run_find_files(&find_options, NULL);
+            }
+            return run_find_duplicates(&find_options, NULL);
         }
         if (find_options.partition_number < 1) {
             fprintf(stderr, "--find-partition needs a partition number of at least 1\n");
@@ -1735,6 +1750,12 @@ int main(int argc, char **argv) {
 
     if (find_files) {
         int rc = run_find_files(&find_options, &plan);
+        close(fd);
+        return rc;
+    }
+
+    if (find_duplicates) {
+        int rc = run_find_duplicates(&find_options, &plan);
         close(fd);
         return rc;
     }
