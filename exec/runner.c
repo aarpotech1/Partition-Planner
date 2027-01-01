@@ -335,6 +335,111 @@ static int run_restore(int fd, const char *device, uint64_t size_bytes, const ch
     return 0;
 }
 
+static int run_tool(char *const argv[], const char *progress_label) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return -1;
+    }
+
+    if (pid == 0) {
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    if (!progress_enabled()) {
+        if (waitpid(pid, &status, 0) < 0) {
+            perror("waitpid");
+            return -1;
+        }
+    } else {
+        for (;;) {
+            pid_t running = waitpid(pid, &status, WNOHANG);
+            if (running == pid) {
+                break;
+            }
+            if (running < 0) {
+                progress_end();
+                perror("waitpid");
+                return -1;
+            }
+            progress_spinner(progress_label);
+            usleep(100 * 1000);
+        }
+        progress_end();
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        return 0;
+    }
+    return -1;
+}
+
+static int wait_for_device_node(const char *path, int attempts) {
+    for (int i = 0; i < attempts; i++) {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISBLK(st.st_mode)) {
+            return 0;
+        }
+        usleep(100 * 1000);
+    }
+    return -1;
+}
+
+/* Creates the requested filesystems; only ever called after a successful commit. */
+static int run_mkfs_phase(const PartitionPlan *plan) {
+    int failures = 0;
+    for (size_t i = 0; i < plan->partition_count; i++) {
+        const PlanPartition *p = &plan->partitions[i];
+        if (!p->fs_type[0]) {
+            continue;
+        }
+        char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+        plan_partition_device(plan, p->number, part_device, sizeof(part_device));
+        char progress_label[128];
+        snprintf(progress_label, sizeof(progress_label), "Formatting %s", part_device);
+
+        char tool[PARTMGR_FS_TYPE_MAX + 16];
+        snprintf(tool, sizeof(tool), "mkfs.%s", p->fs_type);
+        char label_option[] = "-L";
+        char *argv[8];
+        int argc = 0;
+        argv[argc++] = tool;
+        if (p->label[0]) {
+            argv[argc++] = label_option;
+            argv[argc++] = p->label;
+        }
+        argv[argc++] = part_device;
+        argv[argc] = NULL;
+
+        if (wait_for_device_node(part_device, 50) != 0) {
+            fprintf(stderr, "Drift by AArpotech 1: FORMAT FAILED: %s did not appear after the commit\n",
+                    part_device);
+            failures++;
+            continue;
+        }
+
+        printf("Drift by AArpotech 1: FORMAT: running %s on %s\n", tool, part_device);
+        fflush(stdout);
+        if (run_tool(argv, progress_label) == 0) {
+            if (p->label[0]) {
+                printf("Drift by AArpotech 1: FORMAT OK: %s filesystem on %s (label %s)\n",
+                       p->fs_type, part_device, p->label);
+            } else {
+                printf("Drift by AArpotech 1: FORMAT OK: %s filesystem on %s\n",
+                       p->fs_type, part_device);
+            }
+        } else {
+            fprintf(stderr,
+                    "Drift by AArpotech 1: FORMAT FAILED: %s could not create a %s filesystem on %s\n",
+                    tool, p->fs_type, part_device);
+            failures++;
+        }
+    }
+    return failures ? -1 : 0;
+}
+
 static int run_sfdisk(const char *device, const char *script_path) {
     int in_fd = open(script_path, O_RDONLY);
     if (in_fd < 0) {
@@ -715,6 +820,7 @@ int main(int argc, char **argv) {
     bool commit = false;
     bool restore = false;
     bool inspect = false;
+    bool mkfs = false;
     bool allow_real_disk = false;
 
     for (int i = 1; i < argc; i++) {
@@ -730,6 +836,8 @@ int main(int argc, char **argv) {
             restore = true;
         } else if (strcmp(argv[i], "--inspect") == 0) {
             inspect = true;
+        } else if (strcmp(argv[i], "--mkfs") == 0) {
+            mkfs = true;
         } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
             allow_real_disk = true;
         } else {
@@ -742,10 +850,16 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
-                "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --plan plan.json [--backup-dir DIR] [--commit] [--mkfs] [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --inspect\n",
                 argv[0], argv[0], argv[0]);
+        return 2;
+    }
+
+    if (mkfs && (!commit || restore || !plan_path)) {
+        fprintf(stderr, "--mkfs creates filesystems only after a successful commit: "
+                        "pass it together with --plan and --commit\n");
         return 2;
     }
 
@@ -848,6 +962,27 @@ int main(int argc, char **argv) {
                                   (uint32_t)sector_size);
         }
         print_changes(current, current_count, sorted_parts, plan.partition_count);
+        if (mkfs) {
+            printf("Would format after commit (only with --commit --mkfs):\n");
+            bool any_fs = false;
+            for (size_t i = 0; i < plan.partition_count; i++) {
+                const PlanPartition *p = &sorted_parts[i];
+                if (!p->fs_type[0]) {
+                    continue;
+                }
+                char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+                plan_partition_device(&plan, p->number, part_device, sizeof(part_device));
+                if (p->label[0]) {
+                    printf("  mkfs.%s -L %s %s\n", p->fs_type, p->label, part_device);
+                } else {
+                    printf("  mkfs.%s %s\n", p->fs_type, part_device);
+                }
+                any_fs = true;
+            }
+            if (!any_fs) {
+                printf("  (no partitions in the plan declare a filesystem type)\n");
+            }
+        }
         fputs(sfdisk_script, stdout);
         free(sfdisk_script);
         close(fd);
@@ -897,5 +1032,15 @@ int main(int argc, char **argv) {
     reload_partitions(device);
     printf("Drift by AArpotech 1: COMMIT OK: %s updated; verified backups saved in %s\n",
            device, backup_dir);
-    return 0;
+
+    int mkfs_rc = 0;
+    if (mkfs) {
+        mkfs_rc = run_mkfs_phase(&plan);
+        if (mkfs_rc != 0) {
+            fprintf(stderr, "Drift by AArpotech 1: filesystem provisioning failed for %s; "
+                            "the partition table was written successfully\n",
+                    device);
+        }
+    }
+    return mkfs_rc;
 }

@@ -337,6 +337,7 @@ static bool parse_partition(JsonParser *parser, PlanPartition *partition) {
         else if (strcmp(key, "start_lba") == 0) bit = 2u;
         else if (strcmp(key, "end_lba") == 0) bit = 4u;
         else if (strcmp(key, "label") == 0) bit = 8u;
+        else if (strcmp(key, "fs_type") == 0) bit = 16u;
         if (bit && (seen & bit)) {
             parser_error(parser, "duplicate partition field");
             return false;
@@ -352,6 +353,8 @@ static bool parse_partition(JsonParser *parser, PlanPartition *partition) {
             if (!parse_uint64(parser, &partition->end_lba)) return false;
         } else if (bit == 8u) {
             if (!parse_string(parser, partition->label, sizeof(partition->label))) return false;
+        } else if (bit == 16u) {
+            if (!parse_string(parser, partition->fs_type, sizeof(partition->fs_type))) return false;
         } else if (!skip_value(parser, 0)) {
             return false;
         }
@@ -592,18 +595,30 @@ int plan_validate(const PartitionPlan *plan,
                 return -1;
             }
         }
+        if (p->fs_type[0]) {
+            if (strlen(p->fs_type) >= PARTMGR_FS_TYPE_MAX) {
+                set_error(error, error_size, "Partition %u has an overly long filesystem type", p->number);
+                return -1;
+            }
+            for (const unsigned char *c = (const unsigned char *)p->fs_type; *c; c++) {
+                if (!isalnum(*c) && *c != '-' && *c != '.') {
+                    set_error(error, error_size,
+                              "Partition %u has an unsupported filesystem type: %s",
+                              p->number, p->fs_type);
+                    return -1;
+                }
+            }
+        }
     }
     return 0;
 }
 
-static void partition_device_path(const char *device, uint32_t number, char *out, size_t out_size) {
-    size_t length = strlen(device);
-    const char *base = strrchr(device, '/');
-    base = base ? base + 1 : device;
+void plan_partition_device(const PartitionPlan *plan, uint32_t number, char *out, size_t out_size) {
+    const char *base = strrchr(plan->device, '/');
+    base = base ? base + 1 : plan->device;
     char separator = *base && isdigit((unsigned char)base[strlen(base) - 1]) ? 'p' : '\0';
-    if (separator) snprintf(out, out_size, "%s%c%u", device, separator, number);
-    else snprintf(out, out_size, "%s%u", device, number);
-    (void)length;
+    if (separator) snprintf(out, out_size, "%s%c%u", plan->device, separator, number);
+    else snprintf(out, out_size, "%s%u", plan->device, number);
 }
 
 char *plan_to_sfdisk_script(const PartitionPlan *plan, char *error, size_t error_size) {
@@ -627,7 +642,7 @@ char *plan_to_sfdisk_script(const PartitionPlan *plan, char *error, size_t error
     for (size_t i = 0; i < plan->partition_count; i++) {
         const PlanPartition *p = &ordered[i];
         char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
-        partition_device_path(plan->device, p->number, part_device, sizeof(part_device));
+        plan_partition_device(plan, p->number, part_device, sizeof(part_device));
         uint64_t size = p->end_lba - p->start_lba + 1;
         if (fprintf(stream, "%s : start=%" PRIu64 ", size=%" PRIu64 ", type=L",
                     part_device, p->start_lba, size) < 0) {

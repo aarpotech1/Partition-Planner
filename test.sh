@@ -43,12 +43,15 @@ grep -q "+ create partition 2: start=" "$WORKDIR/dryrun.txt"
 grep -q "Staged result (1 partition(s))" "$WORKDIR/dryrun.txt"
 
 sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
-    --backup-dir "$WORKDIR/backup" --commit
+    --backup-dir "$WORKDIR/backup" --commit --mkfs
 test -s "$WORKDIR/backup/gpt-backup.sha256"
 
 sudo udevadm settle
 PART_NUMBERS="$(lsblk -nr -o PARTN "$LOOP" | awk 'NF { print $1 }')"
 test "$PART_NUMBERS" = "2"
+PART_FSTYPE="$(lsblk -nr -o FSTYPE "${LOOP}p2")"
+test "$PART_FSTYPE" = "ext4"
+test "$(sudo dumpe2fs -h "${LOOP}p2" 2>/dev/null | awk -F'= ' '/volume name/ { print $2 }')" = "root"
 
 sudo ./exec/runner --device "$LOOP" --inspect > "$WORKDIR/inspect-after.txt"
 grep -q "size: 256 MiB" "$WORKDIR/inspect-after.txt"

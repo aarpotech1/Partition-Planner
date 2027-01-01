@@ -7,12 +7,14 @@
 #define PARTMGR_MAX_PARTITIONS 128
 #define PARTMGR_DEVICE_PATH_MAX 512
 #define PARTMGR_PARTITION_LABEL_MAX 256
+#define PARTMGR_FS_TYPE_MAX 32
 
 typedef struct {
     uint32_t number;
     uint64_t start_lba;
     uint64_t end_lba;
     char label[PARTMGR_PARTITION_LABEL_MAX];
+    char fs_type[PARTMGR_FS_TYPE_MAX];
 } PlanPartition;
 
 typedef struct {
@@ -35,5 +37,8 @@ int plan_validate(const PartitionPlan *plan,
 
 /* Returns a malloc-allocated sfdisk script, which the caller must free. */
 char *plan_to_sfdisk_script(const PartitionPlan *plan, char *error, size_t error_size);
+
+/* Fills out with the /dev path of partition `number` on the plan's device. */
+void plan_partition_device(const PartitionPlan *plan, uint32_t number, char *out, size_t out_size);
 
 #endif
