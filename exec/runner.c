@@ -6,6 +6,7 @@
 #include "usage.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -35,6 +36,8 @@
 #define BOOT_CODE_BYTES 440
 #define BOOT_BACKUP_FILE "mbr-boot-sector.bin"
 #define BOOT_MANIFEST_FILE "boot-clean.sha256"
+
+static int pread_exact(int fd, unsigned char *buf, size_t len, off_t offset);
 
 static int sha256_buffer(const unsigned char *buf, size_t len, char out_hex[SHA256_HEX_LEN + 1]) {
     unsigned char digest[EVP_MAX_MD_SIZE];
@@ -3191,9 +3194,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) ||
-        (!restore && !plan_path && !inspect && !report_mode && !boot_clean &&
-         !clone_table && !wipe_partition)) {
+    if ((commit && restore) ||
+        (!restore && !plan_path && !inspect && !analyze && !report_mode && !boot_clean &&
+         !clone_table && !wipe_partition && !app_uninstall && !find_files && !find_duplicates &&
+         !encrypt_backups && !decrypt_backups && !luks_encrypt && !luks_open &&
+         !close_encrypted) ||
+        (!device && !app_uninstall && !find_files && !find_duplicates &&
+         !encrypt_backups && !decrypt_backups && !close_encrypted)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"

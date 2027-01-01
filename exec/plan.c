@@ -106,6 +106,7 @@ static bool parse_hex4(JsonParser *parser, uint32_t *value) {
 }
 
 static bool parse_string(JsonParser *parser, char *output, size_t output_size) {
+    skip_whitespace(parser);
     if (parser->position >= parser->length || parser->data[parser->position++] != '"') {
         parser_error(parser, "expected string");
         return false;
