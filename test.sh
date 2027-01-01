@@ -219,7 +219,42 @@ if sudo ./exec/runner --device "$LOOP" --backup-dir "$WORKDIR/backup" --restore 
 fi
 grep -q "Refusing to write" "$WORKDIR/guard.txt"
 grep -q "mounted at" "$WORKDIR/guard.txt"
+if sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+        --wipe-partition 2 --commit --backup-dir "$WORKDIR/backup" \
+        > "$WORKDIR/wipe-mounted.txt" 2>&1; then
+    echo "ERROR: partition wipe succeeded while the partition was mounted" >&2
+    sudo umount "${LOOP}p2"
+    exit 1
+fi
+grep -q "Refusing to write" "$WORKDIR/wipe-mounted.txt"
+grep -q "mounted at" "$WORKDIR/wipe-mounted.txt"
 sudo umount "${LOOP}p2"
+
+# Secure wipe: require --commit, verify edge backups, zero pass, then optional random pass.
+if sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+        --wipe-partition 2 --backup-dir "$WORKDIR/backup" > "$WORKDIR/wipe-dry.txt" 2>&1; then
+    echo "ERROR: partition wipe succeeded without --commit" >&2
+    exit 1
+fi
+grep -q "requires --commit" "$WORKDIR/wipe-dry.txt"
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+    --wipe-partition 2 --commit --backup-dir "$WORKDIR/backup" > "$WORKDIR/wipe-zero.txt"
+grep -q "WIPE PASS 1 OK: zero overwrite wrote 100663296 bytes" "$WORKDIR/wipe-zero.txt"
+sudo dd if="${LOOP}p2" bs=1M count=1 status=none | cmp -n 1048576 - /dev/zero
+test -s "$WORKDIR/backup/partition-2-head-1m.bin"
+test -s "$WORKDIR/backup/partition-2-tail-1m.bin"
+WIPE_MANIFEST="$WORKDIR/backup/partition-2-wipe.sha256"
+sudo grep -q "$(sudo sha256sum "$WORKDIR/backup/partition-2-head-1m.bin" | awk '{print $1}')  partition-2-head-1m.bin" "$WIPE_MANIFEST"
+sudo grep -q "$(sudo sha256sum "$WORKDIR/backup/partition-2-tail-1m.bin" | awk '{print $1}')  partition-2-tail-1m.bin" "$WIPE_MANIFEST"
+sudo ./exec/runner --device "$LOOP" --plan "$WORKDIR/plan.json" \
+    --wipe-partition 2 --commit --random-pass --backup-dir "$WORKDIR/backup" \
+    > "$WORKDIR/wipe-random.txt"
+grep -q "WIPE PASS 1 OK: zero overwrite wrote 100663296 bytes" "$WORKDIR/wipe-random.txt"
+grep -q "WIPE PASS 2 OK: random overwrite wrote 100663296 bytes" "$WORKDIR/wipe-random.txt"
+if sudo dd if="${LOOP}p2" bs=1M count=1 status=none | cmp -n 1048576 - /dev/zero; then
+    echo "ERROR: random pass left the first MiB entirely zero" >&2
+    exit 1
+fi
 
 # Guided app uninstall: refuses in dry-run, and removes nothing without a selection.
 if sudo ./exec/runner --app-uninstall; then

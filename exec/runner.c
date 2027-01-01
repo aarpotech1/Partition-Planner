@@ -2015,6 +2015,193 @@ static int run_boot_clean(int fd, const char *device, uint64_t size_bytes,
     return 0;
 }
 
+static int verify_wipe_backup(const char *path, const char *expected_hex) {
+    unsigned char *buf = malloc(REGION_BYTES);
+    if (!buf) {
+        fprintf(stderr, "Out of memory verifying %s\n", path);
+        return -1;
+    }
+    char got_hex[SHA256_HEX_LEN + 1];
+    int rc = read_exact_file(path, buf, REGION_BYTES, NULL);
+    if (rc == 0 && (sha256_buffer(buf, REGION_BYTES, got_hex) != 0 ||
+                    !hex_equal_const_time(got_hex, expected_hex))) {
+        fprintf(stderr, "SHA-256 verification failed for %s\n", path);
+        rc = -1;
+    }
+    free(buf);
+    return rc;
+}
+
+static int write_wipe_manifest(const char *path, const char *device,
+                               uint32_t number, const PlanPartition *partition,
+                               uint32_t sector_size, uint64_t partition_bytes,
+                               const char *head_name, const char *head_hex,
+                               const char *tail_name, const char *tail_hex) {
+    char body[2048];
+    int n = snprintf(body, sizeof(body),
+                     "device=%s\npartition=%u\nstart_lba=%llu\nend_lba=%llu\n"
+                     "sector_size=%u\npartition_bytes=%llu\n"
+                     "%s  %s\n%s  %s\n",
+                     device, number, (unsigned long long)partition->start_lba,
+                     (unsigned long long)partition->end_lba, sector_size,
+                     (unsigned long long)partition_bytes, head_hex, head_name,
+                     tail_hex, tail_name);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        fprintf(stderr, "Could not prepare partition wipe manifest\n");
+        return -1;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror(path);
+        return -1;
+    }
+    int rc = write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n, NULL);
+    if (rc == 0 && fsync(fd) != 0) {
+        perror("fsync wipe manifest");
+        rc = -1;
+    }
+    close(fd);
+    return rc;
+}
+
+static int wipe_partition_pass(int fd, const char *device, uint64_t offset,
+                               uint64_t size_bytes, bool random_pass,
+                               unsigned int pass_number) {
+    const size_t chunk_size = 1024 * 1024;
+    unsigned char *buffer = malloc(chunk_size);
+    if (!buffer) {
+        fprintf(stderr, "Out of memory wiping %s\n", device);
+        return -1;
+    }
+    if (!random_pass) {
+        memset(buffer, 0, chunk_size);
+    }
+    uint64_t written = 0;
+    char label[128];
+    snprintf(label, sizeof(label), "Wiping %s (pass %u)", device, pass_number);
+
+    while (written < size_bytes) {
+        size_t chunk = (size_t)((size_bytes - written) < chunk_size
+                                    ? (size_bytes - written) : chunk_size);
+        if (random_pass && RAND_bytes(buffer, (int)chunk) != 1) {
+            fprintf(stderr, "Could not generate random data for pass %u\n", pass_number);
+            free(buffer);
+            return -1;
+        }
+        size_t chunk_done = 0;
+        while (chunk_done < chunk) {
+            ssize_t n = pwrite(fd, buffer + chunk_done, chunk - chunk_done,
+                               (off_t)(offset + written + chunk_done));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                progress_end();
+                fprintf(stderr, "Wipe pass %u failed after %llu bytes on %s: %s\n",
+                        pass_number, (unsigned long long)written, device, strerror(errno));
+                free(buffer);
+                return -1;
+            }
+            chunk_done += (size_t)n;
+            written += (uint64_t)n;
+            progress_bar(label, written, size_bytes);
+        }
+    }
+    progress_end();
+    free(buffer);
+    if (fsync(fd) != 0) {
+        fprintf(stderr, "Wipe pass %u fsync failed on %s: %s\n",
+                pass_number, device, strerror(errno));
+        return -1;
+    }
+    printf("Drift by AArpotech 1: WIPE PASS %u OK: %s overwrite wrote %llu bytes\n",
+           pass_number, random_pass ? "random" : "zero",
+           (unsigned long long)written);
+    return 0;
+}
+
+static int run_wipe_partition(int fd, const PartitionPlan *plan, const char *device,
+                              uint64_t device_size, uint32_t sector_size,
+                              uint32_t number, bool random_pass, const char *backup_dir) {
+    const PlanPartition *target = NULL;
+    for (size_t i = 0; i < plan->partition_count; i++) {
+        if (plan->partitions[i].number == number) {
+            target = &plan->partitions[i];
+            break;
+        }
+    }
+    if (!target) {
+        fprintf(stderr, "Drift by AArpotech 1: partition %u is not in the plan\n", number);
+        return 1;
+    }
+
+    DevicePartition current[PARTMGR_MAX_PARTITIONS];
+    size_t current_count = 0;
+    char layout_error[256] = {0};
+    if (read_gpt_layout(fd, device_size, sector_size, current, PARTMGR_MAX_PARTITIONS,
+                        &current_count, layout_error, sizeof(layout_error)) != 0) {
+        fprintf(stderr, "Cannot verify partition %u on %s: %s\n", number, device, layout_error);
+        return 1;
+    }
+    const DevicePartition *on_disk = find_device_partition(current, current_count, number);
+    if (!on_disk || on_disk->start_lba != target->start_lba ||
+        on_disk->end_lba != target->end_lba) {
+        fprintf(stderr, "Refusing to wipe partition %u: its plan range does not match the on-disk partition\n",
+                number);
+        return 1;
+    }
+
+    uint64_t start_offset = target->start_lba * (uint64_t)sector_size;
+    uint64_t partition_bytes = (target->end_lba - target->start_lba + 1) * (uint64_t)sector_size;
+    if (partition_bytes < REGION_BYTES || start_offset > device_size ||
+        partition_bytes > device_size - start_offset ||
+        start_offset > (uint64_t)INT64_MAX ||
+        partition_bytes > (uint64_t)INT64_MAX - start_offset) {
+        fprintf(stderr, "Partition %u has an invalid or too-small byte range for secure wiping\n", number);
+        return 1;
+    }
+
+    if (mkdir(backup_dir, 0700) < 0 && errno != EEXIST) {
+        perror(backup_dir);
+        return 1;
+    }
+    char head_name[128], tail_name[128], manifest_name[128];
+    char head_path[640], tail_path[640], manifest_path[640];
+    snprintf(head_name, sizeof(head_name), "partition-%u-head-1m.bin", number);
+    snprintf(tail_name, sizeof(tail_name), "partition-%u-tail-1m.bin", number);
+    snprintf(manifest_name, sizeof(manifest_name), "partition-%u-wipe.sha256", number);
+    snprintf(head_path, sizeof(head_path), "%s/%s", backup_dir, head_name);
+    snprintf(tail_path, sizeof(tail_path), "%s/%s", backup_dir, tail_name);
+    snprintf(manifest_path, sizeof(manifest_path), "%s/%s", backup_dir, manifest_name);
+
+    char head_hex[SHA256_HEX_LEN + 1], tail_hex[SHA256_HEX_LEN + 1];
+    if (backup_region(fd, (off_t)start_offset, REGION_BYTES, head_path, NULL, head_hex) != 0 ||
+        backup_region(fd, (off_t)(start_offset + partition_bytes - REGION_BYTES),
+                      REGION_BYTES, tail_path, NULL, tail_hex) != 0 ||
+        verify_wipe_backup(head_path, head_hex) != 0 ||
+        verify_wipe_backup(tail_path, tail_hex) != 0 ||
+        write_wipe_manifest(manifest_path, device, number, target, sector_size,
+                            partition_bytes, head_name, head_hex, tail_name, tail_hex) != 0) {
+        fprintf(stderr, "Wipe backups were not fully verified; refusing to wipe partition %u\n", number);
+        return 1;
+    }
+
+    char part_device[PARTMGR_DEVICE_PATH_MAX + 32];
+    plan_partition_device(plan, number, part_device, sizeof(part_device));
+    printf("Drift by AArpotech 1: WIPE: verified first/last 1 MiB SHA-256 backups for %s in %s\n",
+           part_device, backup_dir);
+    if (wipe_partition_pass(fd, part_device, start_offset, partition_bytes, false, 1) != 0) {
+        return 1;
+    }
+    if (random_pass && wipe_partition_pass(fd, part_device, start_offset, partition_bytes,
+                                           true, 2) != 0) {
+        return 1;
+    }
+    printf("Drift by AArpotech 1: WIPE OK: partition %u securely overwritten; manifest %s\n",
+           number, manifest_path);
+    return 0;
+}
+
 static int run_analyze(const char *device) {
     int fd = open(device, O_RDONLY);
     if (fd < 0) {
@@ -2341,6 +2528,9 @@ int main(int argc, char **argv) {
     bool inspect = false;
     bool analyze = false;
     bool boot_clean = false;
+    bool wipe_partition = false;
+    int wipe_partition_number = 0;
+    bool wipe_random_pass = false;
     bool mkfs = false;
     bool fsck_mode = false;
     bool fsck_repair = false;
@@ -2387,6 +2577,11 @@ int main(int argc, char **argv) {
             analyze = true;
         } else if (strcmp(argv[i], "--boot-clean") == 0) {
             boot_clean = true;
+        } else if (strcmp(argv[i], "--wipe-partition") == 0 && i + 1 < argc) {
+            wipe_partition = true;
+            wipe_partition_number = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--random-pass") == 0) {
+            wipe_random_pass = true;
         } else if (strcmp(argv[i], "--mkfs") == 0) {
             mkfs = true;
         } else if (strcmp(argv[i], "--fsck") == 0 && i + 1 < argc) {
@@ -2491,9 +2686,10 @@ int main(int argc, char **argv) {
 
     if (list_plans) {
         if (device || plan_path || use_plan_name || restore || inspect || analyze ||
-            boot_clean || mkfs || fsck_mode || defrag_mode || app_uninstall ||
-            encrypt_backups || decrypt_backups || find_files || find_duplicates ||
-            luks_encrypt || luks_open || close_encrypted || clone_table) {
+            boot_clean || wipe_partition || wipe_random_pass || mkfs || fsck_mode ||
+            defrag_mode || app_uninstall || encrypt_backups || decrypt_backups ||
+            find_files || find_duplicates || luks_encrypt || luks_open ||
+            close_encrypted || clone_table) {
             fprintf(stderr, "--list-plans takes no --device and cannot be combined with other modes\n");
             return 2;
         }
@@ -2528,8 +2724,35 @@ int main(int argc, char **argv) {
         plan_path = resolved_plan;
     }
 
+    if (wipe_random_pass && !wipe_partition) {
+        fprintf(stderr, "--random-pass is valid only with --wipe-partition\n");
+        return 2;
+    }
+    if (wipe_partition) {
+        if (wipe_partition_number < 1) {
+            fprintf(stderr, "--wipe-partition needs a partition number of at least 1\n");
+            return 2;
+        }
+        if (!device || !plan_path) {
+            fprintf(stderr, "--wipe-partition requires --device and --plan (or --use-plan)\n");
+            return 2;
+        }
+        if (restore || inspect || analyze || boot_clean || mkfs || fsck_mode || fsck_repair ||
+            defrag_mode || defrag_run || app_uninstall || find_files || find_duplicates ||
+            encrypt_backups || decrypt_backups || luks_encrypt || luks_open || close_encrypted ||
+            clone_table || source_device) {
+            fprintf(stderr, "--wipe-partition cannot be combined with other operation modes\n");
+            return 2;
+        }
+        if (!commit) {
+            fprintf(stderr, "Refusing to wipe a partition in dry-run: --wipe-partition requires --commit\n");
+            return 1;
+        }
+    }
+
     if (!device || (commit && restore) ||
-        (!restore && !plan_path && !inspect && !boot_clean && !clone_table)) {
+        (!restore && !plan_path && !inspect && !boot_clean && !clone_table &&
+         !wipe_partition)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
@@ -2538,6 +2761,7 @@ int main(int argc, char **argv) {
                 "  %s --device /dev/loopN --plan plan.json --defrag NUM [--defrag-run] [--commit]\n"
                 "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n"
                 "  %s --device /dev/loopN --boot-clean --backup-dir DIR --commit [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --plan plan.json --wipe-partition NUM --commit [--random-pass] [--backup-dir DIR]\n"
                 "  %s --device /dev/loopN --inspect\n"
                 "  %s --device /dev/loopN --analyze\n"
                 "  %s --app-uninstall --commit\n"
@@ -2551,7 +2775,8 @@ int main(int argc, char **argv) {
                 "  %s --find-files (--find-root DIR | --plan plan.json --find-partition NUM) [--name PATTERN] [--min-size B] [--max-size B] [--newer-than-days N] [--older-than-days N]\n"
                 "  %s --find-duplicates (--find-root DIR | --plan plan.json --find-partition NUM)\n",
                 argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
-                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0]);
+                argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0], argv[0],
+                argv[0]);
         return 2;
     }
 
@@ -2867,6 +3092,13 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Refusing plan: %s\n", plan_error);
         close(fd);
         return 1;
+    }
+
+    if (wipe_partition) {
+        int rc = run_wipe_partition(fd, &plan, device, size_bytes, (uint32_t)sector_size,
+                                    (uint32_t)wipe_partition_number, wipe_random_pass, backup_dir);
+        close(fd);
+        return rc;
     }
 
     if (fsck_mode) {
