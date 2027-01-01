@@ -2753,9 +2753,13 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (!device || (commit && restore) ||
-        (!restore && !plan_path && !inspect && !boot_clean && !clone_table &&
-         !wipe_partition)) {
+    if ((commit && restore) ||
+        (!restore && !plan_path && !inspect && !analyze && !boot_clean && !clone_table &&
+         !wipe_partition && !app_uninstall && !find_files && !find_duplicates &&
+         !encrypt_backups && !decrypt_backups && !luks_encrypt && !luks_open &&
+         !close_encrypted) ||
+        (!device && !app_uninstall && !find_files && !find_duplicates &&
+         !encrypt_backups && !decrypt_backups && !close_encrypted)) {
         fprintf(stderr,
                 "Drift by AArpotech 1\n"
                 "Usage:\n"
