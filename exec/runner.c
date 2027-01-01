@@ -1,0 +1,423 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <openssl/evp.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define REGION_BYTES (1024 * 1024)
+#define SHA256_HEX_LEN 64
+#define HEAD_FILE "gpt-head-1m.bin"
+#define TAIL_FILE "gpt-tail-1m.bin"
+#define MANIFEST_FILE "gpt-backup.sha256"
+
+static int sha256_buffer(const unsigned char *buf, size_t len, char out_hex[SHA256_HEX_LEN + 1]) {
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int dlen = 0;
+
+    if (EVP_Digest(buf, len, digest, &dlen, EVP_sha256(), NULL) != 1 || dlen != 32) {
+        return -1;
+    }
+
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned int i = 0; i < dlen; i++) {
+        out_hex[i * 2] = hex[(digest[i] >> 4) & 0x0f];
+        out_hex[i * 2 + 1] = hex[digest[i] & 0x0f];
+    }
+    out_hex[SHA256_HEX_LEN] = '\0';
+    return 0;
+}
+
+static bool hex_equal_const_time(const char *a, const char *b) {
+    unsigned char diff = 0;
+    for (size_t i = 0; i < SHA256_HEX_LEN; i++) {
+        diff |= (unsigned char)(tolower((unsigned char)a[i]) ^ tolower((unsigned char)b[i]));
+    }
+    return diff == 0;
+}
+
+static int read_exact_file(const char *path, unsigned char *buf, size_t len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        perror(path);
+        return -1;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) < 0 || (uint64_t)st.st_size != (uint64_t)len) {
+        fprintf(stderr, "%s: expected exact size %zu bytes\n", path, len);
+        close(fd);
+        return -1;
+    }
+
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, buf + done, len - done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "Short read on %s\n", path);
+            close(fd);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+
+    close(fd);
+    return 0;
+}
+
+static int write_exact_at(int fd, off_t offset, const unsigned char *buf, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = pwrite(fd, buf + done, len - done, offset + (off_t)done);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) {
+                continue;
+            }
+            perror("pwrite");
+            return -1;
+        }
+        done += (size_t)w;
+    }
+    return 0;
+}
+
+static int backup_region(int src_fd,
+                         off_t offset,
+                         size_t len,
+                         const char *out_path,
+                         char out_hex[SHA256_HEX_LEN + 1]) {
+    unsigned char *buf = malloc(len);
+    if (!buf) {
+        return -1;
+    }
+
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(src_fd, buf + done, len - done, offset + (off_t)done);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "pread failed at offset %lld\n", (long long)offset);
+            free(buf);
+            return -1;
+        }
+        done += (size_t)n;
+    }
+
+    if (sha256_buffer(buf, len, out_hex) != 0) {
+        free(buf);
+        return -1;
+    }
+
+    int out_fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (out_fd < 0) {
+        perror(out_path);
+        free(buf);
+        return -1;
+    }
+
+    int rc = (write_exact_at(out_fd, 0, buf, len) == 0 && fsync(out_fd) == 0) ? 0 : -1;
+    if (rc != 0) {
+        perror("fsync backup");
+    }
+
+    free(buf);
+    close(out_fd);
+    return rc;
+}
+
+static int write_manifest(const char *manifest_path,
+                          uint64_t size_bytes,
+                          const char *head_hex,
+                          const char *tail_hex) {
+    int fd = open(manifest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        perror(manifest_path);
+        return -1;
+    }
+
+    char body[512];
+    int n = snprintf(body, sizeof(body),
+                     "size_bytes=%llu\n%s  %s\n%s  %s\n",
+                     (unsigned long long)size_bytes,
+                     head_hex, HEAD_FILE,
+                     tail_hex, TAIL_FILE);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = (write_exact_at(fd, 0, (const unsigned char *)body, (size_t)n) == 0 &&
+              fsync(fd) == 0) ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
+static int load_manifest(const char *manifest_path,
+                         uint64_t *out_size,
+                         char head_hex[SHA256_HEX_LEN + 1],
+                         char tail_hex[SHA256_HEX_LEN + 1]) {
+    FILE *fp = fopen(manifest_path, "r");
+    if (!fp) {
+        perror(manifest_path);
+        return -1;
+    }
+
+    bool got_size = false, got_head = false, got_tail = false;
+    char line[512];
+
+    while (fgets(line, sizeof(line), fp)) {
+        unsigned long long sz = 0;
+        char digest[128], name[128];
+
+        if (sscanf(line, "size_bytes=%llu", &sz) == 1) {
+            *out_size = (uint64_t)sz;
+            got_size = true;
+        } else if (sscanf(line, "%64s  %127s", digest, name) == 2 &&
+                   strlen(digest) == SHA256_HEX_LEN) {
+            if (strcmp(name, HEAD_FILE) == 0) {
+                memcpy(head_hex, digest, SHA256_HEX_LEN + 1);
+                got_head = true;
+            } else if (strcmp(name, TAIL_FILE) == 0) {
+                memcpy(tail_hex, digest, SHA256_HEX_LEN + 1);
+                got_tail = true;
+            }
+        }
+    }
+
+    fclose(fp);
+    if (!got_size || !got_head || !got_tail) {
+        fprintf(stderr, "Manifest %s is incomplete or malformed\n", manifest_path);
+        return -1;
+    }
+    return 0;
+}
+
+static int reload_partitions(const char *device) {
+    int fd = open(device, O_RDONLY);
+    if (fd < 0) {
+        perror(device);
+        return -1;
+    }
+    int rc = ioctl(fd, BLKRRPART);
+    if (rc < 0) {
+        perror("BLKRRPART (run partprobe if partitions are still settling)");
+    }
+    close(fd);
+    return rc;
+}
+
+static int run_restore(int fd, const char *device, uint64_t size_bytes, const char *backup_dir) {
+    char head_path[512], tail_path[512], manifest_path[512];
+    snprintf(head_path, sizeof(head_path), "%s/%s", backup_dir, HEAD_FILE);
+    snprintf(tail_path, sizeof(tail_path), "%s/%s", backup_dir, TAIL_FILE);
+    snprintf(manifest_path, sizeof(manifest_path), "%s/%s", backup_dir, MANIFEST_FILE);
+
+    uint64_t recorded_size = 0;
+    char want_head[SHA256_HEX_LEN + 1], want_tail[SHA256_HEX_LEN + 1];
+    if (load_manifest(manifest_path, &recorded_size, want_head, want_tail) != 0) {
+        return -1;
+    }
+
+    if (recorded_size != size_bytes) {
+        fprintf(stderr,
+                "Refusing restore: device size (%llu bytes) does not match backup (%llu bytes)\n",
+                (unsigned long long)size_bytes, (unsigned long long)recorded_size);
+        return -1;
+    }
+
+    unsigned char *head_buf = malloc(REGION_BYTES);
+    unsigned char *tail_buf = malloc(REGION_BYTES);
+    if (!head_buf || !tail_buf) {
+        free(head_buf);
+        free(tail_buf);
+        return -1;
+    }
+
+    char got_head[SHA256_HEX_LEN + 1], got_tail[SHA256_HEX_LEN + 1];
+    bool ok = read_exact_file(head_path, head_buf, REGION_BYTES) == 0 &&
+              read_exact_file(tail_path, tail_buf, REGION_BYTES) == 0 &&
+              sha256_buffer(head_buf, REGION_BYTES, got_head) == 0 &&
+              sha256_buffer(tail_buf, REGION_BYTES, got_tail) == 0;
+
+    if (!ok) {
+        free(head_buf);
+        free(tail_buf);
+        return -1;
+    }
+
+    if (!hex_equal_const_time(got_head, want_head) ||
+        !hex_equal_const_time(got_tail, want_tail)) {
+        fprintf(stderr, "SHA-256 verification failed; refusing to touch %s\n", device);
+        free(head_buf);
+        free(tail_buf);
+        return -1;
+    }
+
+    int rc = (write_exact_at(fd, 0, head_buf, REGION_BYTES) == 0 &&
+              write_exact_at(fd, (off_t)(size_bytes - REGION_BYTES), tail_buf, REGION_BYTES) == 0 &&
+              fsync(fd) == 0) ? 0 : -1;
+
+    free(head_buf);
+    free(tail_buf);
+    if (rc != 0) {
+        fprintf(stderr, "Restore write failed on %s\n", device);
+        return -1;
+    }
+
+    close(fd);
+    reload_partitions(device);
+    printf("RESTORE OK: verified SHA-256 digests and restored %s from %s\n", device, backup_dir);
+    return 0;
+}
+
+static int run_sfdisk(const char *device, const char *script_path) {
+    int in_fd = open(script_path, O_RDONLY);
+    if (in_fd < 0) {
+        perror(script_path);
+        return -1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        close(in_fd);
+        return -1;
+    }
+
+    if (pid == 0) {
+        if (dup2(in_fd, STDIN_FILENO) < 0) {
+            _exit(127);
+        }
+        close(in_fd);
+        char *const argv[] = {"sfdisk", "--wipe", "always", (char *)device, NULL};
+        execvp("sfdisk", argv);
+        _exit(127);
+    }
+
+    close(in_fd);
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) {
+        perror("waitpid");
+        return -1;
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
+
+static bool is_loop_device(const char *path) {
+    return strncmp(path, "/dev/loop", 9) == 0;
+}
+
+int main(int argc, char **argv) {
+    const char *device = NULL;
+    const char *script = NULL;
+    const char *backup_dir = "/tmp/partmgr-backup";
+    bool commit = false;
+    bool restore = false;
+    bool allow_real_disk = false;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+            device = argv[++i];
+        } else if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
+            script = argv[++i];
+        } else if (strcmp(argv[i], "--backup-dir") == 0 && i + 1 < argc) {
+            backup_dir = argv[++i];
+        } else if (strcmp(argv[i], "--commit") == 0) {
+            commit = true;
+        } else if (strcmp(argv[i], "--restore") == 0) {
+            restore = true;
+        } else if (strcmp(argv[i], "--allow-real-disk") == 0) {
+            allow_real_disk = true;
+        } else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (!device || (commit && restore) || (!restore && !script)) {
+        fprintf(stderr,
+                "Usage:\n"
+                "  %s --device /dev/loopN --script plan.sfdisk [--backup-dir DIR] [--commit] [--allow-real-disk]\n"
+                "  %s --device /dev/loopN --backup-dir DIR --restore [--allow-real-disk]\n",
+                argv[0], argv[0]);
+        return 2;
+    }
+
+    if (!is_loop_device(device) && !allow_real_disk) {
+        fprintf(stderr, "Refusing non-loop device %s without --allow-real-disk\n", device);
+        return 1;
+    }
+
+    int fd = open(device, O_RDWR | O_EXCL);
+    if (fd < 0) {
+        fprintf(stderr, "Exclusive open failed on %s: %s\n", device, strerror(errno));
+        return 1;
+    }
+
+    uint64_t size_bytes = 0;
+    if (ioctl(fd, BLKGETSIZE64, &size_bytes) < 0 || size_bytes < (uint64_t)(2 * REGION_BYTES)) {
+        fprintf(stderr, "Invalid block device size on %s\n", device);
+        close(fd);
+        return 1;
+    }
+
+    if (restore) {
+        if (run_restore(fd, device, size_bytes, backup_dir) != 0) {
+            close(fd);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!commit) {
+        printf("DRY-RUN OK: %s (%llu bytes) locked exclusively; no writes performed.\n",
+               device, (unsigned long long)size_bytes);
+        close(fd);
+        return 0;
+    }
+
+    if (mkdir(backup_dir, 0700) < 0 && errno != EEXIST) {
+        perror(backup_dir);
+        close(fd);
+        return 1;
+    }
+
+    char head_path[512], tail_path[512], manifest_path[512];
+    snprintf(head_path, sizeof(head_path), "%s/%s", backup_dir, HEAD_FILE);
+    snprintf(tail_path, sizeof(tail_path), "%s/%s", backup_dir, TAIL_FILE);
+    snprintf(manifest_path, sizeof(manifest_path), "%s/%s", backup_dir, MANIFEST_FILE);
+
+    char head_hex[SHA256_HEX_LEN + 1], tail_hex[SHA256_HEX_LEN + 1];
+    if (backup_region(fd, 0, REGION_BYTES, head_path, head_hex) != 0 ||
+        backup_region(fd, (off_t)(size_bytes - REGION_BYTES), REGION_BYTES, tail_path, tail_hex) != 0 ||
+        write_manifest(manifest_path, size_bytes, head_hex, tail_hex) != 0) {
+        close(fd);
+        return 1;
+    }
+
+    /* Release O_EXCL fd before spawning sfdisk so sfdisk can open the device. */
+    close(fd);
+
+    if (run_sfdisk(device, script) != 0) {
+        fprintf(stderr, "sfdisk failed; verified backups remain in %s\n", backup_dir);
+        return 1;
+    }
+
+    reload_partitions(device);
+    printf("COMMIT OK: %s updated; verified backups saved in %s\n", device, backup_dir);
+    return 0;
+}
